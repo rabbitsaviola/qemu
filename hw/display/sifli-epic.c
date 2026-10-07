@@ -78,6 +78,7 @@ typedef struct EpicLayer {
     unsigned br_off;
     unsigned src_off;
     unsigned fill_off;
+    unsigned misc_off;      /* SIFLI_EPIC_<name>_MISC_CFG */
     bool transformable;     /* VL is the only layer with the ROT/SCALE block */
 } EpicLayer;
 
@@ -94,9 +95,9 @@ typedef struct EpicLayer {
  */
 static const EpicLayer epic_layers[] = {
     { "L0", 1, SIFLI_EPIC_L0_CFG, SIFLI_EPIC_L0_TL_POS, SIFLI_EPIC_L0_BR_POS,
-      SIFLI_EPIC_L0_SRC, SIFLI_EPIC_L0_FILL, false },
+      SIFLI_EPIC_L0_SRC, SIFLI_EPIC_L0_FILL, SIFLI_EPIC_L0_MISC_CFG, false },
     { "VL", 0, SIFLI_EPIC_VL_CFG, SIFLI_EPIC_VL_TL_POS, SIFLI_EPIC_VL_BR_POS,
-      SIFLI_EPIC_VL_SRC, SIFLI_EPIC_VL_FILL, true },
+      SIFLI_EPIC_VL_SRC, SIFLI_EPIC_VL_FILL, SIFLI_EPIC_VL_MISC_CFG, true },
 };
 
 typedef struct EpicPixel {
@@ -625,6 +626,41 @@ static void epic_draw_coeng_ezip_scaled(SifliEpicState *s, const EpicLayer *l,
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* Layer configuration.                                                */
+/* ------------------------------------------------------------------ */
+
+/*
+ * What a layer's CFG says, plus the one thing that comes from the MISC_CFG
+ * beside it. Both drawing paths read the same fields out of the same word, so
+ * it is decoded once here rather than once per path.
+ */
+typedef struct EpicLayerCfg {
+    unsigned format;        /* CFG.FORMAT, one of the EPIC_FMT_* */
+    unsigned src_bpp;       /* bytes per source pixel, from the format */
+    unsigned src_stride;    /* bytes per source row */
+    unsigned alpha;         /* CFG.ALPHA, the alpha to use when told to */
+    bool alpha_sel;         /* take the alpha from CFG rather than the pixel */
+    bool blend;             /* use the source pixel's own alpha */
+    bool mirrored;          /* MISC_CFG asks for a flip */
+} EpicLayerCfg;
+
+static void epic_layer_decode(uint32_t cfg, uint32_t misc, EpicLayerCfg *out)
+{
+    out->format = cfg & EPIC_L_CFG_FORMAT_Msk;
+    out->src_bpp = epic_src_bpp(out->format);
+    out->src_stride = (cfg & EPIC_L_CFG_WIDTH_Msk) >> EPIC_L_CFG_WIDTH_Pos;
+    out->alpha = (cfg & EPIC_L_CFG_ALPHA_Msk) >> EPIC_L_CFG_ALPHA_Pos;
+    out->alpha_sel = (cfg & EPIC_L_CFG_ALPHA_SEL) != 0;
+    out->blend = (cfg & EPIC_L_CFG_ALPHA_BLEND) != 0;
+    /*
+     * On 52x the mirror bits live only in VL's MISC_CFG, and only the
+     * transform unit reads them; L0's copy of the register has no bit here.
+     */
+    out->mirrored = (misc & (EPIC_VL_MISC_CFG_H_MIRROR |
+                             EPIC_VL_MISC_CFG_V_MIRROR)) != 0;
+}
+
 /*
  * Draw the VL layer through the rotation and scaling unit.
  *
@@ -648,15 +684,9 @@ static void epic_draw_layer_transformed(SifliEpicState *s, const EpicLayer *l,
 {
     uint32_t cfg = s->reg[l->cfg_off / 4];
     uint32_t br = s->reg[l->br_off / 4];
-    uint32_t misc = s->reg[SIFLI_EPIC_VL_MISC_CFG / 4];
     uint32_t extents = s->reg[SIFLI_EPIC_VL_EXTENTS / 4];
-    unsigned format = cfg & EPIC_L_CFG_FORMAT_Msk;
-    unsigned src_bpp = epic_src_bpp(format);
-    unsigned src_stride = (cfg & EPIC_L_CFG_WIDTH_Msk) >> EPIC_L_CFG_WIDTH_Pos;
-    unsigned alpha = (cfg & EPIC_L_CFG_ALPHA_Msk) >> EPIC_L_CFG_ALPHA_Pos;
-    bool alpha_sel = (cfg & EPIC_L_CFG_ALPHA_SEL) != 0;
-    bool blend = (cfg & EPIC_L_CFG_ALPHA_BLEND) != 0;
     uint32_t src = sifli_sbus_to_cpu_addr(s->reg[l->src_off / 4]);
+    EpicLayerCfg lc;
     unsigned max_col = (extents & EPIC_VL_EXTENTS_MAX_COL_Msk) >>
                        EPIC_VL_EXTENTS_MAX_COL_Pos;
     unsigned max_line = (extents & EPIC_VL_EXTENTS_MAX_LINE_Msk) >>
@@ -666,9 +696,10 @@ static void epic_draw_layer_transformed(SifliEpicState *s, const EpicLayer *l,
     EpicVlTransform t;
     unsigned x, y;
 
+    epic_layer_decode(cfg, s->reg[l->misc_off / 4], &lc);
     epic_vl_transform_init(s, l, &t);
 
-    if (misc & (EPIC_VL_MISC_CFG_H_MIRROR | EPIC_VL_MISC_CFG_V_MIRROR)) {
+    if (lc.mirrored) {
         /*
          * Mirroring is part of the same unit but is not modelled: the HAL
          * only reaches it from a caller that sets h_mirror/v_mirror, and the
@@ -700,24 +731,24 @@ static void epic_draw_layer_transformed(SifliEpicState *s, const EpicLayer *l,
                 continue;
             }
 
-            addr = (int64_t)src + (int64_t)sy * src_stride +
-                   (int64_t)sx * src_bpp;
+            addr = (int64_t)src + (int64_t)sy * lc.src_stride +
+                   (int64_t)sx * lc.src_bpp;
             if (addr < 0 || addr > UINT32_MAX ||
-                !epic_guest_read(addr, raw, src_bpp)) {
+                !epic_guest_read(addr, raw, lc.src_bpp)) {
                 continue;
             }
 
-            px = epic_decode_pixel(raw, format);
-            if (alpha_sel) {
-                a = alpha;
-            } else if (blend) {
+            px = epic_decode_pixel(raw, lc.format);
+            if (lc.alpha_sel) {
+                a = lc.alpha;
+            } else if (lc.blend) {
                 a = px.a;
             } else {
                 a = 255;
             }
 
             dst = canvas + ((y - cy0) * cw + (x - cx0)) * dst_bpp;
-            epic_composite(dst, o_format, format, px, a);
+            epic_composite(dst, o_format, lc.format, px, a);
         }
     }
 }
@@ -738,19 +769,16 @@ static void epic_draw_layer(SifliEpicState *s, const EpicLayer *l,
     uint32_t cfg = s->reg[l->cfg_off / 4];
     uint32_t tl = s->reg[l->tl_off / 4];
     uint32_t br = s->reg[l->br_off / 4];
-    unsigned format = cfg & EPIC_L_CFG_FORMAT_Msk;
-    unsigned src_bpp = epic_src_bpp(format);
-    unsigned src_stride = (cfg & EPIC_L_CFG_WIDTH_Msk) >> EPIC_L_CFG_WIDTH_Pos;
-    unsigned alpha = (cfg & EPIC_L_CFG_ALPHA_Msk) >> EPIC_L_CFG_ALPHA_Pos;
-    bool alpha_sel = (cfg & EPIC_L_CFG_ALPHA_SEL) != 0;
-    bool blend = (cfg & EPIC_L_CFG_ALPHA_BLEND) != 0;
     uint32_t src = sifli_sbus_to_cpu_addr(s->reg[l->src_off / 4]);
     uint32_t coeng = s->reg[SIFLI_EPIC_COENG_CFG / 4];
+    EpicLayerCfg lc;
     unsigned lx0 = tl & EPIC_CANVAS_X_Msk;
     unsigned ly0 = (tl & EPIC_CANVAS_Y_Msk) >> EPIC_CANVAS_Y_Pos;
     unsigned lx1 = br & EPIC_CANVAS_X_Msk;
     unsigned ly1 = (br & EPIC_CANVAS_Y_Msk) >> EPIC_CANVAS_Y_Pos;
     unsigned x, y;
+
+    epic_layer_decode(cfg, s->reg[l->misc_off / 4], &lc);
 
     if (!(cfg & EPIC_L_CFG_ACTIVE)) {
         return;
@@ -797,7 +825,7 @@ static void epic_draw_layer(SifliEpicState *s, const EpicLayer *l,
         return;
     }
 
-    if (src_stride == 0) {
+    if (lc.src_stride == 0) {
         /*
          * A stride of zero is not a stride the hardware can walk, and the
          * HAL never leaves one behind. Without it every row would land on
@@ -808,15 +836,16 @@ static void epic_draw_layer(SifliEpicState *s, const EpicLayer *l,
                       l->name);
         return;
     }
-    if (format != EPIC_FMT_RGB565 && format != EPIC_FMT_RGB888 &&
-        format != EPIC_FMT_ARGB8888 && format != EPIC_FMT_ARGB8565) {
+    if (lc.format != EPIC_FMT_RGB565 && lc.format != EPIC_FMT_RGB888 &&
+        lc.format != EPIC_FMT_ARGB8888 && lc.format != EPIC_FMT_ARGB8565) {
         /*
          * A8/A4/A2/L8 want the colour coordinate engine, the palette or the
          * mask registers, none of which are modelled.
          */
         qemu_log_mask(LOG_GUEST_ERROR,
                       "sifli-epic: %s uses source format %u, which is not "
-                      "implemented; the layer is skipped\n", l->name, format);
+                      "implemented; the layer is skipped\n", l->name,
+                      lc.format);
         return;
     }
 
@@ -833,27 +862,27 @@ static void epic_draw_layer(SifliEpicState *s, const EpicLayer *l,
 
     for (y = MAX(ly0, cy0); y <= MIN(ly1, cy0 + ch - 1); y++) {
         for (x = MAX(lx0, cx0); x <= MIN(lx1, cx0 + cw - 1); x++) {
-            uint32_t src_addr = src + (y - ly0) * src_stride +
-                                (x - lx0) * src_bpp;
+            uint32_t src_addr = src + (y - ly0) * lc.src_stride +
+                                (x - lx0) * lc.src_bpp;
             uint8_t raw[4];
             EpicPixel px;
             uint8_t *dst = canvas + ((y - cy0) * cw + (x - cx0)) * dst_bpp;
             unsigned a;
 
-            if (!epic_guest_read(src_addr, raw, src_bpp)) {
+            if (!epic_guest_read(src_addr, raw, lc.src_bpp)) {
                 continue;
             }
-            px = epic_decode_pixel(raw, format);
+            px = epic_decode_pixel(raw, lc.format);
 
-            if (alpha_sel) {
-                a = alpha;
-            } else if (blend) {
+            if (lc.alpha_sel) {
+                a = lc.alpha;
+            } else if (lc.blend) {
                 a = px.a;
             } else {
                 a = 255;
             }
 
-            epic_composite(dst, o_format, format, px, a);
+            epic_composite(dst, o_format, lc.format, px, a);
         }
     }
 }
