@@ -119,6 +119,25 @@ config SIFLI_SF32LB52X
     # naming any particular one.
     imply I2C_DEVICES
 
+config SIFLI_SF32LB56X
+    bool
+    default y
+    depends on TCG && ARM
+    select ARM_V7M
+    select SIFLI_USART
+    select SIFLI_DMA
+    select SIFLI_REGBANK
+    select SIFLI_EPIC
+    select SIFLI_EZIP
+    select SIFLI_LCDC
+    select SIFLI_LCD_PANEL
+    select SIFLI_I2C
+    select SIFLI_GPIO
+    # The board's I2C slaves -- a touch controller among them -- are -device
+    # only, so the SoC ships the group of user-pluggable devices rather than
+    # naming any particular one.
+    imply I2C_DEVICES
+
 config MPS3R
     bool
     default y
