@@ -50,6 +50,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qapi/error.h"
 #include "hw/display/sifli-epic.h"
 #include "hw/irq.h"
 #include "hw/misc/sifli-sbus.h"
@@ -79,25 +80,70 @@ typedef struct EpicLayer {
     unsigned src_off;
     unsigned fill_off;
     unsigned misc_off;      /* SIFLI_EPIC_<name>_MISC_CFG */
-    bool transformable;     /* VL is the only layer with the ROT/SCALE block */
+    bool transformable;     /* has the EXTENTS/ROT/SCALE block at all */
+
+    /*
+     * The transform's own parameter registers. The rest of that block sits at
+     * the fixed offsets below, because every layer that has one has the same
+     * one -- VL and L2 differ in where their blocks start, not in their shape
+     * -- but these two are not inside the layer block and so are not a
+     * constant distance from its CFG.
+     *
+     * Only read for a transformable layer; left zero otherwise.
+     */
+    unsigned rot_m_off;     /* ROT_M_CFG1; CFG2/CFG3 follow at +4 and +8 */
+    unsigned scale_init_off;/* SCALE_INIT_CFG1; CFG2 follows at +4 */
 } EpicLayer;
 
 /*
- * The live layers, listed in the order the hardware composites them:
+ * Offsets within a transformable layer's block, from its CFG. Checked
+ * against both VL (CFG 0x01c) and L2 (CFG 0x090) in the SDK's epic.h, which
+ * declare the same twelve registers in the same order.
+ */
+#define EPIC_XF_EXTENTS_DELTA   0x0c
+#define EPIC_XF_ROT_DELTA       0x18
+#define EPIC_XF_SCALE_H_DELTA   0x20
+#define EPIC_XF_SCALE_V_DELTA   0x24
+
+/*
+ * The layers a series has, listed in the order the hardware composites them:
  * furthest from the viewer first. L0 is the graphics layer the HAL paints
  * backgrounds and copies into; VL is the video layer that goes on top of it,
  * which is also the one HAL_EPIC_ConfigFilling sets up when it fills with an
- * alpha rather than an opaque colour.
+ * alpha rather than an opaque colour. 56x adds L1 and L2 between them, and
+ * its compositor allocates upwards from L2, so a model that stopped at L0 and
+ * VL would silently drop the upper layers of a multi-layer frame.
  *
  * The channel numbers are HAL LayerIdx2CH's, not the layer index
- * (bf0_hal_epic.c:1445): the co-engine selects a channel, and VL happens to
- * be channel 0 and L0 channel 1.
+ * (bf0_hal_epic.c:1445): the co-engine selects a channel, and the mapping --
+ * VL 0, L0 1, L1 2, L2 3 -- is the same on both series.
  */
-static const EpicLayer epic_layers[] = {
+static const EpicLayer epic_layers_52x[] = {
     { "L0", 1, SIFLI_EPIC_L0_CFG, SIFLI_EPIC_L0_TL_POS, SIFLI_EPIC_L0_BR_POS,
-      SIFLI_EPIC_L0_SRC, SIFLI_EPIC_L0_FILL, SIFLI_EPIC_L0_MISC_CFG, false },
+      SIFLI_EPIC_L0_SRC, SIFLI_EPIC_L0_FILL, SIFLI_EPIC_L0_MISC_CFG,
+      false, 0, 0 },
     { "VL", 0, SIFLI_EPIC_VL_CFG, SIFLI_EPIC_VL_TL_POS, SIFLI_EPIC_VL_BR_POS,
-      SIFLI_EPIC_VL_SRC, SIFLI_EPIC_VL_FILL, SIFLI_EPIC_VL_MISC_CFG, true },
+      SIFLI_EPIC_VL_SRC, SIFLI_EPIC_VL_FILL, SIFLI_EPIC_VL_MISC_CFG,
+      true, SIFLI_EPIC_VL_ROT_M_CFG1, SIFLI_EPIC_VL_SCALE_INIT_CFG1 },
+};
+
+static const EpicLayer epic_layers_56x[] = {
+    { "L0", 1, SIFLI_EPIC_L0_CFG, SIFLI_EPIC_L0_TL_POS, SIFLI_EPIC_L0_BR_POS,
+      SIFLI_EPIC_L0_SRC, SIFLI_EPIC_L0_FILL, SIFLI_EPIC_L0_MISC_CFG,
+      false, 0, 0 },
+    /*
+     * L1 has no EXTENTS/ROT/SCALE block: it is a plain rectangle like L0, so
+     * there is nothing to transform and no transform registers to name.
+     */
+    { "L1", 2, SIFLI_EPIC_L1_CFG, SIFLI_EPIC_L1_TL_POS, SIFLI_EPIC_L1_BR_POS,
+      SIFLI_EPIC_L1_SRC, SIFLI_EPIC_L1_FILL, SIFLI_EPIC_L1_MISC_CFG,
+      false, 0, 0 },
+    { "L2", 3, SIFLI_EPIC_L2_CFG, SIFLI_EPIC_L2_TL_POS, SIFLI_EPIC_L2_BR_POS,
+      SIFLI_EPIC_L2_SRC, SIFLI_EPIC_L2_FILL, SIFLI_EPIC_L2_MISC_CFG,
+      true, SIFLI_EPIC_L2_ROT_M_CFG1, SIFLI_EPIC_L2_SCALE_INIT_CFG1 },
+    { "VL", 0, SIFLI_EPIC_VL_CFG, SIFLI_EPIC_VL_TL_POS, SIFLI_EPIC_VL_BR_POS,
+      SIFLI_EPIC_VL_SRC, SIFLI_EPIC_VL_FILL, SIFLI_EPIC_VL_MISC_CFG,
+      true, SIFLI_EPIC_VL_ROT_M_CFG1, SIFLI_EPIC_VL_SCALE_INIT_CFG1 },
 };
 
 typedef struct EpicPixel {
@@ -425,18 +471,22 @@ static void epic_vl_sin_cos(uint32_t rot, uint32_t misc,
 }
 
 /*
- * Whether the VL registers ask for a transform at all. With none of these
- * set the layer is a plain rectangle copy and takes the byte-for-byte path
- * above, which is what keeps an untransformed job identical.
+ * Whether a layer's transform registers ask for a transform at all. With none
+ * of these set the layer is a plain rectangle copy and takes the byte-for-byte
+ * path above, which is what keeps an untransformed job identical.
+ *
+ * Everything outside the layer block (MISC_CFG, the ROT_M and SCALE_INIT
+ * registers) has the same bit layout on both series; only where the layer's
+ * own block sits differs, and that comes from the layer table.
  */
-static bool epic_vl_transform_active(SifliEpicState *s)
+static bool epic_vl_transform_active(SifliEpicState *s, const EpicLayer *l)
 {
-    uint32_t rot = s->reg[SIFLI_EPIC_VL_ROT / 4];
-    uint32_t misc = s->reg[SIFLI_EPIC_VL_MISC_CFG / 4];
-    uint32_t mcfg1 = s->reg[SIFLI_EPIC_VL_ROT_M_CFG1 / 4];
-    uint32_t pitch_h = s->reg[SIFLI_EPIC_VL_SCALE_RATIO_H / 4] &
+    uint32_t rot = s->reg[(l->cfg_off + EPIC_XF_ROT_DELTA) / 4];
+    uint32_t misc = s->reg[l->misc_off / 4];
+    uint32_t mcfg1 = s->reg[l->rot_m_off / 4];
+    uint32_t pitch_h = s->reg[(l->cfg_off + EPIC_XF_SCALE_H_DELTA) / 4] &
                        EPIC_VL_SCALE_RATIO_XPITCH_Msk;
-    uint32_t pitch_v = s->reg[SIFLI_EPIC_VL_SCALE_RATIO_V / 4] &
+    uint32_t pitch_v = s->reg[(l->cfg_off + EPIC_XF_SCALE_V_DELTA) / 4] &
                        EPIC_VL_SCALE_RATIO_YPITCH_Msk;
 
     if ((rot & EPIC_VL_ROT_DEG_Msk) || (misc & EPIC_VL_MISC_CFG_DEG_FORCE) ||
@@ -455,9 +505,9 @@ static bool epic_vl_transform_active(SifliEpicState *s)
         (pitch_v != EPIC_VL_SCALE_1 && pitch_v != 0)) {
         return true;
     }
-    if ((s->reg[SIFLI_EPIC_VL_SCALE_INIT_CFG1 / 4] &
+    if ((s->reg[l->scale_init_off / 4] &
          EPIC_VL_SCALE_INIT_CFG1_X_VAL_Msk) ||
-        (s->reg[SIFLI_EPIC_VL_SCALE_INIT_CFG2 / 4] &
+        (s->reg[(l->scale_init_off + 4) / 4] &
          EPIC_VL_SCALE_INIT_CFG2_Y_VAL_Msk)) {
         return true;
     }
@@ -484,11 +534,11 @@ static void epic_vl_transform_init(SifliEpicState *s, const EpicLayer *l,
                                    EpicVlTransform *t)
 {
     uint32_t tl = s->reg[l->tl_off / 4];
-    uint32_t rot = s->reg[SIFLI_EPIC_VL_ROT / 4];
-    uint32_t misc = s->reg[SIFLI_EPIC_VL_MISC_CFG / 4];
-    uint32_t mcfg1 = s->reg[SIFLI_EPIC_VL_ROT_M_CFG1 / 4];
-    uint32_t mcfg2 = s->reg[SIFLI_EPIC_VL_ROT_M_CFG2 / 4];
-    uint32_t mcfg3 = s->reg[SIFLI_EPIC_VL_ROT_M_CFG3 / 4];
+    uint32_t rot = s->reg[(l->cfg_off + EPIC_XF_ROT_DELTA) / 4];
+    uint32_t misc = s->reg[l->misc_off / 4];
+    uint32_t mcfg1 = s->reg[l->rot_m_off / 4];
+    uint32_t mcfg2 = s->reg[(l->rot_m_off + 4) / 4];
+    uint32_t mcfg3 = s->reg[(l->rot_m_off + 8) / 4];
     int32_t pivot_x = epic_vl_signed(mcfg2, EPIC_VL_ROT_M_CFG2_M_PIVOT_X_Msk,
                                      EPIC_VL_ROT_M_CFG2_M_PIVOT_X_Pos);
     int32_t pivot_y = epic_vl_signed(mcfg2, EPIC_VL_ROT_M_CFG2_M_PIVOT_Y_Msk,
@@ -496,13 +546,13 @@ static void epic_vl_transform_init(SifliEpicState *s, const EpicLayer *l,
 
     t->lx0 = tl & EPIC_CANVAS_X_Msk;
     t->ly0 = (tl & EPIC_CANVAS_Y_Msk) >> EPIC_CANVAS_Y_Pos;
-    t->pitch_x = s->reg[SIFLI_EPIC_VL_SCALE_RATIO_H / 4] &
+    t->pitch_x = s->reg[(l->cfg_off + EPIC_XF_SCALE_H_DELTA) / 4] &
                  EPIC_VL_SCALE_RATIO_XPITCH_Msk;
-    t->pitch_y = s->reg[SIFLI_EPIC_VL_SCALE_RATIO_V / 4] &
+    t->pitch_y = s->reg[(l->cfg_off + EPIC_XF_SCALE_V_DELTA) / 4] &
                  EPIC_VL_SCALE_RATIO_YPITCH_Msk;
-    t->init_x = s->reg[SIFLI_EPIC_VL_SCALE_INIT_CFG1 / 4] &
+    t->init_x = s->reg[l->scale_init_off / 4] &
                 EPIC_VL_SCALE_INIT_CFG1_X_VAL_Msk;
-    t->init_y = s->reg[SIFLI_EPIC_VL_SCALE_INIT_CFG2 / 4] &
+    t->init_y = s->reg[(l->scale_init_off + 4) / 4] &
                 EPIC_VL_SCALE_INIT_CFG2_Y_VAL_Msk;
     t->pivot_x_16p16 = (int64_t)pivot_x << 16;
     t->pivot_y_16p16 = (int64_t)pivot_y << 16;
@@ -640,17 +690,20 @@ typedef struct EpicLayerCfg {
     unsigned src_bpp;       /* bytes per source pixel, from the format */
     unsigned src_stride;    /* bytes per source row */
     unsigned alpha;         /* CFG.ALPHA, the alpha to use when told to */
+    bool active;            /* CFG.ACTIVE: this layer is part of the job */
     bool alpha_sel;         /* take the alpha from CFG rather than the pixel */
     bool blend;             /* use the source pixel's own alpha */
     bool mirrored;          /* MISC_CFG asks for a flip */
 } EpicLayerCfg;
 
-static void epic_layer_decode(uint32_t cfg, uint32_t misc, EpicLayerCfg *out)
+static void epic_layer_decode_52x(uint32_t cfg, uint32_t misc,
+                                  EpicLayerCfg *out)
 {
     out->format = cfg & EPIC_L_CFG_FORMAT_Msk;
     out->src_bpp = epic_src_bpp(out->format);
     out->src_stride = (cfg & EPIC_L_CFG_WIDTH_Msk) >> EPIC_L_CFG_WIDTH_Pos;
     out->alpha = (cfg & EPIC_L_CFG_ALPHA_Msk) >> EPIC_L_CFG_ALPHA_Pos;
+    out->active = (cfg & EPIC_L_CFG_ACTIVE) != 0;
     out->alpha_sel = (cfg & EPIC_L_CFG_ALPHA_SEL) != 0;
     out->blend = (cfg & EPIC_L_CFG_ALPHA_BLEND) != 0;
     /*
@@ -660,6 +713,46 @@ static void epic_layer_decode(uint32_t cfg, uint32_t misc, EpicLayerCfg *out)
     out->mirrored = (misc & (EPIC_VL_MISC_CFG_H_MIRROR |
                              EPIC_VL_MISC_CFG_V_MIRROR)) != 0;
 }
+
+static void epic_layer_decode_56x(uint32_t cfg, uint32_t misc,
+                                  EpicLayerCfg *out)
+{
+    out->format = cfg & EPIC_L_CFG56_FORMAT_Msk;
+    out->src_bpp = epic_src_bpp(out->format);
+    out->src_stride = (cfg & EPIC_L_CFG56_WIDTH_Msk) >> EPIC_L_CFG56_WIDTH_Pos;
+    out->alpha = (cfg & EPIC_L_CFG56_ALPHA_Msk) >> EPIC_L_CFG56_ALPHA_Pos;
+    out->active = (cfg & EPIC_L_CFG56_ACTIVE) != 0;
+    out->alpha_sel = (cfg & EPIC_L_CFG56_ALPHA_SEL) != 0;
+    out->blend = (cfg & EPIC_L_CFG56_ALPHA_BLEND) != 0;
+    out->mirrored = (misc & EPIC_L_CFG56_MIRROR) != 0;
+}
+
+/*
+ * One series' EPIC: how it reads a layer's configuration, and which layers it
+ * has. The machine picks one by name, because the same binary carries both.
+ *
+ * The two decodes are written out rather than driven from a bitfield table.
+ * There are twelve numbers between them; a table would be a dozen indices
+ * serving a dozen lines, and these can be read against the SDK's own headers
+ * -- where the fields are named the same way -- at a glance.
+ */
+typedef struct SifliEpicVariant {
+    void (*decode)(uint32_t cfg, uint32_t misc, EpicLayerCfg *out);
+    const EpicLayer *layers;
+    unsigned num_layers;
+} SifliEpicVariant;
+
+static const SifliEpicVariant epic_variant_52x = {
+    .decode = epic_layer_decode_52x,
+    .layers = epic_layers_52x,
+    .num_layers = ARRAY_SIZE(epic_layers_52x),
+};
+
+static const SifliEpicVariant epic_variant_56x = {
+    .decode = epic_layer_decode_56x,
+    .layers = epic_layers_56x,
+    .num_layers = ARRAY_SIZE(epic_layers_56x),
+};
 
 /*
  * Draw the VL layer through the rotation and scaling unit.
@@ -684,7 +777,7 @@ static void epic_draw_layer_transformed(SifliEpicState *s, const EpicLayer *l,
 {
     uint32_t cfg = s->reg[l->cfg_off / 4];
     uint32_t br = s->reg[l->br_off / 4];
-    uint32_t extents = s->reg[SIFLI_EPIC_VL_EXTENTS / 4];
+    uint32_t extents = s->reg[(l->cfg_off + EPIC_XF_EXTENTS_DELTA) / 4];
     uint32_t src = sifli_sbus_to_cpu_addr(s->reg[l->src_off / 4]);
     EpicLayerCfg lc;
     unsigned max_col = (extents & EPIC_VL_EXTENTS_MAX_COL_Msk) >>
@@ -696,7 +789,7 @@ static void epic_draw_layer_transformed(SifliEpicState *s, const EpicLayer *l,
     EpicVlTransform t;
     unsigned x, y;
 
-    epic_layer_decode(cfg, s->reg[l->misc_off / 4], &lc);
+    s->variant->decode(cfg, s->reg[l->misc_off / 4], &lc);
     epic_vl_transform_init(s, l, &t);
 
     if (lc.mirrored) {
@@ -778,9 +871,9 @@ static void epic_draw_layer(SifliEpicState *s, const EpicLayer *l,
     unsigned ly1 = (br & EPIC_CANVAS_Y_Msk) >> EPIC_CANVAS_Y_Pos;
     unsigned x, y;
 
-    epic_layer_decode(cfg, s->reg[l->misc_off / 4], &lc);
+    s->variant->decode(cfg, s->reg[l->misc_off / 4], &lc);
 
-    if (!(cfg & EPIC_L_CFG_ACTIVE)) {
+    if (!lc.active) {
         return;
     }
     if (lx1 < lx0 || ly1 < ly0) {
@@ -794,7 +887,7 @@ static void epic_draw_layer(SifliEpicState *s, const EpicLayer *l,
     if ((coeng & EPIC_COENG_CFG_EZIP_EN) &&
         ((coeng & EPIC_COENG_CFG_EZIP_CH_SEL_Msk) >>
          EPIC_COENG_CFG_EZIP_CH_SEL_Pos) == l->channel) {
-        if (l->transformable && epic_vl_transform_active(s)) {
+        if (l->transformable && epic_vl_transform_active(s, l)) {
             EpicVlTransform t;
 
             epic_vl_transform_init(s, l, &t);
@@ -854,7 +947,7 @@ static void epic_draw_layer(SifliEpicState *s, const EpicLayer *l,
      * rectangle read: it re-reads the same registers as a mapping from
      * output pixels back to source ones.
      */
-    if (l->transformable && epic_vl_transform_active(s)) {
+    if (l->transformable && epic_vl_transform_active(s, l)) {
         epic_draw_layer_transformed(s, l, canvas, cx0, cy0, cw, ch, dst_bpp,
                                     o_format);
         return;
@@ -976,9 +1069,9 @@ static void epic_run(SifliEpicState *s)
         }
     }
 
-    for (i = 0; i < ARRAY_SIZE(epic_layers); i++) {
-        epic_draw_layer(s, &epic_layers[i], canvas, x0, y0, w, h, dst_bpp,
-                        o_format);
+    for (i = 0; i < s->variant->num_layers; i++) {
+        epic_draw_layer(s, &s->variant->layers[i], canvas, x0, y0, w, h,
+                        dst_bpp, o_format);
     }
 
     for (i = 0; i < h; i++) {
@@ -1101,6 +1194,12 @@ static void sifli_epic_init(Object *obj)
 {
     SifliEpicState *s = SIFLI_EPIC(obj);
 
+    /*
+     * A default for a hand-written "-device sifli-epic": the machines always
+     * set the property, so this only decides what such a device means.
+     */
+    s->variant_name = g_strdup("52x");
+
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
 
     memory_region_init_io(&s->mmio, obj, &sifli_epic_ops, s,
@@ -1108,7 +1207,29 @@ static void sifli_epic_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mmio);
 }
 
+static void sifli_epic_realize(DeviceState *dev, Error **errp)
+{
+    SifliEpicState *s = SIFLI_EPIC(dev);
+
+    if (!strcmp(s->variant_name, "52x")) {
+        s->variant = &epic_variant_52x;
+    } else if (!strcmp(s->variant_name, "56x")) {
+        s->variant = &epic_variant_56x;
+    } else {
+        error_setg(errp, "%s: unknown variant '%s', expected 52x or 56x",
+                   TYPE_SIFLI_EPIC, s->variant_name);
+    }
+}
+
 static const Property sifli_epic_properties[] = {
+    /*
+     * Which series this is. It decides two things the two EPICs do not agree
+     * on: how many layers there are, and where a layer's CFG fields sit --
+     * 56x has no A2 format, so its FORMAT is three bits and everything above
+     * it is one bit lower.
+     */
+    DEFINE_PROP_STRING("variant", SifliEpicState, variant_name),
+
     /*
      * The EZIP decoder this engine's co-engine reads pixels from. It is a
      * link rather than a plain pointer so the machine wires it the way it
@@ -1125,6 +1246,7 @@ static void sifli_epic_class_init(ObjectClass *klass, const void *data)
 
     device_class_set_legacy_reset(dc, sifli_epic_reset);
     device_class_set_props(dc, sifli_epic_properties);
+    dc->realize = sifli_epic_realize;
 }
 
 static const TypeInfo sifli_epic_info = {

@@ -22,6 +22,9 @@
 # [17] 是触控链（I2C → FT6146 → GPIO1 → NVIC）：寄存器用 qtest 敲，
 # 手指只能从 QMP 的 qom-set 注入，两个协议要交错，所以拆到 qtest-touch.py。
 #
+# [18] 是两代 EPIC 的对照：同一个 CFG 值要在 52x 和 56x 下解出不同结果，
+# 所以它自己起两台机器，故意不走上面那个绑死 sf32lb52x 的 run()。
+#
 # 用法：bash notes/qtest-sifli.sh
 #
 # 环境变量可覆盖：
@@ -943,6 +946,72 @@ else
         FAILED=$((FAILED + 1))
     fi
 fi
+
+echo
+echo "[18] EPIC：两代 variant 的解码与图层集合"
+# 同一个 CFG 值在两代下必须解出不同结果，这是钉住"两套 decode 没写反"的唯一办法。
+# 56x 没有 A2 格式（EPIC_SUPPORT_A2 在该系列不存在），CFG.FORMAT 于是只有 3 bit
+# 而不是 4，上面的字段整体下移一位：ACTIVE 在 56x 是 bit29、在 52x 是 bit30。
+# 于是同一个 0x20020000 在 56x 下是"ACTIVE | 源行距 4"，在 52x 下 ACTIVE 根本没
+# 置位，图层该被跳过。
+#
+# 顺带钉图层集合：56x 有 L1 和 L2，52x 没有。两代写同样一串寄存器，56x 的输出
+# 会被 L1/L2 覆盖，52x 一动不动。
+#
+# 两代的 EPIC 基址不同（52x 0x50007000、56x 0x40007000），所以这一段自己起机器，
+# 不走上面那个绑死 sf32lb52x 的 run()。
+#
+# 源图两格：0x20002000 两个红 0xF800，0x20002004 两个绿 0x07E0。画布清成蓝
+# （CANVAS_BG 的 B 通道 = 0xff，RGB565 里是 0x001F），所以"没画"和"画错了"
+# 分得开：没画是 0x1f001f00。
+epic_variant() {
+    _m=$1; _base=$2; _extra=$3
+    _r() { printf '0x%08x' $(( _base + $1 )); }
+    {
+        echo 'write 0x20002000 0x4 0x00f800f8'
+        echo 'write 0x20002004 0x4 0xe007e007'
+        echo "writel $(_r 0x018) 0x000000ff"      # CANVAS_BG  蓝
+        echo "writel $(_r 0x010) 0x00000000"      # CANVAS_TL
+        echo "writel $(_r 0x014) 0x00000001"      # CANVAS_BR
+        echo "writel $(_r 0x0f8) 0x00000000"      # AHB_CTRL   目标=RAM, RGB565
+        echo "writel $(_r 0x0fc) 0x20001000"      # AHB_MEM
+        echo "writel $(_r 0x100) 0x00000000"      # AHB_STRIDE
+        if [ "$_extra" = l1 ]; then
+            echo "writel $(_r 0x070) 0x20020000"
+            echo "writel $(_r 0x074) 0x00000000"
+            echo "writel $(_r 0x078) 0x00000001"
+            echo "writel $(_r 0x080) 0x20002004"
+        fi
+        if [ "$_extra" = l2 ]; then
+            echo "writel $(_r 0x090) 0x20020000"
+            echo "writel $(_r 0x094) 0x00000000"
+            echo "writel $(_r 0x098) 0x00000001"
+            echo "writel $(_r 0x0a4) 0x20002004"
+        fi
+        echo "writel $(_r 0x050) 0x20020000"      # L0  ACTIVE|行距 4
+        echo "writel $(_r 0x054) 0x00000000"
+        echo "writel $(_r 0x058) 0x00000001"
+        echo "writel $(_r 0x060) 0x20002000"
+        echo "writel $(_r 0x000) 0x00000001"      # COMMAND.START
+        echo 'read 0x20001000 0x4'
+    } | timeout 30 "$QEMU" -M "$_m" -display none -accel qtest \
+          -serial none -qtest stdio 2>/dev/null | tr -d '\r' \
+      | grep -E '^OK' | tail -1
+}
+vals=$(printf '%s\n%s\n%s\n%s\n%s\n%s\n' \
+    "$(epic_variant sf32lb56x 0x40007000 none)" \
+    "$(epic_variant sf32lb52x 0x50007000 none)" \
+    "$(epic_variant sf32lb56x 0x40007000 l1)" \
+    "$(epic_variant sf32lb52x 0x50007000 l1)" \
+    "$(epic_variant sf32lb56x 0x40007000 l2)" \
+    "$(epic_variant sf32lb52x 0x50007000 l2)")
+i=0
+check 0x00f800f8 "56x：L0 被激活（ACTIVE 在 bit29）"
+check 0x1f001f00 "52x：同一个 CFG，图层没被激活"
+check 0xe007e007 "56x：L1 参与合成"
+check 0x1f001f00 "52x：没有 L1 这一层"
+check 0xe007e007 "56x：L2 参与合成"
+check 0x1f001f00 "52x：没有 L2 这一层"
 
 echo
 if [ "$FAILED" -eq 0 ]; then

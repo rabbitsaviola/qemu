@@ -497,6 +497,12 @@ static void sifli_sf32lb52x_init(MachineState *machine)
             qdev_prop_set_string(ezip, "tool", tool);
         }
 
+        /*
+         * The layer count and the CFG layout differ between series; this is
+         * which one this SoC has.
+         */
+        qdev_prop_set_string(epic, "variant", "52x");
+
         object_property_add_child(OBJECT(machine), "epic", OBJECT(epic));
         object_property_add_child(OBJECT(machine), "ezip", OBJECT(ezip));
 

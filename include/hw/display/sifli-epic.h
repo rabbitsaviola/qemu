@@ -164,6 +164,32 @@ enum {
  */
 #define EPIC_L_CFG_FILTER_EN        BIT(15)
 
+/*
+ * The same fields on 56x, one bit lower each.
+ *
+ * The cause is a feature, not a layout choice: EPIC_SUPPORT_A2 does not exist
+ * on that series (bf0_hal_epic.h:18-40), so FORMAT=7 means nothing and the
+ * field is three bits instead of four. Everything above it -- ALPHA_SEL,
+ * ALPHA, FILTER_EN, WIDTH, ACTIVE, ALPHA_BLEND -- therefore shifts down by
+ * one. The mirror is a separate change of its own: 52x's V_MIRROR and
+ * H_MIRROR collapse into a single MIRROR, which sits at bit 2, the position
+ * H_MIRROR held.
+ *
+ * These are compiled in alongside the 52x set rather than selected at
+ * compile time, because one binary carries both machines and a layer's
+ * registers are decoded by whichever variant its EPIC was built with.
+ */
+#define EPIC_L_CFG56_FORMAT_Msk     (0x7u << 0)
+#define EPIC_L_CFG56_ALPHA_SEL      BIT(3)
+#define EPIC_L_CFG56_ALPHA_Pos      4
+#define EPIC_L_CFG56_ALPHA_Msk      (0xffu << 4)
+#define EPIC_L_CFG56_WIDTH_Pos      15
+#define EPIC_L_CFG56_WIDTH_Msk      (0x1fffu << 15)
+#define EPIC_L_CFG56_ACTIVE         BIT(29)
+#define EPIC_L_CFG56_ALPHA_BLEND    BIT(30)
+/* In MISC_CFG rather than CFG, as on 52x. */
+#define EPIC_L_CFG56_MIRROR         BIT(2)
+
 /* Source pixel formats, from EPIC_L0_CFG_FMT_*. */
 enum {
     EPIC_FMT_RGB565 = 0,
@@ -295,6 +321,13 @@ enum {
  */
 #define SIFLI_EPIC_MMIO_SIZE        0x1000
 
+/*
+ * One series' EPIC: how a layer's CFG is decoded, and which layers exist.
+ * Defined in hw/display/sifli-epic.c and chosen by the machine, because a
+ * single binary carries every series.
+ */
+struct SifliEpicVariant;
+
 struct SifliEpicState {
     SysBusDevice parent_obj;
 
@@ -310,6 +343,12 @@ struct SifliEpicState {
      * window, which is not memory and would decode nothing.
      */
     SifliEzipState *ezip;
+
+    /* Resolved from the "variant" property at realize. */
+    const struct SifliEpicVariant *variant;
+
+    /* The property's storage; see sifli_epic_realize(). */
+    char *variant_name;
 };
 
 #endif /* HW_DISPLAY_SIFLI_EPIC_H */

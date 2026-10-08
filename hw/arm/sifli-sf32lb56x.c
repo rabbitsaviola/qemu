@@ -507,6 +507,13 @@ static void sifli_sf32lb56x_init(MachineState *machine)
             qdev_prop_set_string(ezip, "tool", tool);
         }
 
+        /*
+         * The layer count and the CFG layout differ between series; this is
+         * which one this SoC has. 56x has L1 and L2 between L0 and VL, and a
+         * three-bit FORMAT, so getting this wrong is not cosmetic.
+         */
+        qdev_prop_set_string(epic, "variant", "56x");
+
         object_property_add_child(OBJECT(machine), "epic", OBJECT(epic));
         object_property_add_child(OBJECT(machine), "ezip", OBJECT(ezip));
 
