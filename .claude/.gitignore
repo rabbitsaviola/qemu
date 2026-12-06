@@ -1,0 +1,5 @@
+# hook 的运行状态（上次审过的指纹和 HEAD），机器相关，不进版本库
+.state/
+
+# Claude Code 自己的 worktree
+worktrees/
