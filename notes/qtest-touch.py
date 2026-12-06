@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """用 qtest 验证触控那条链：I2C 控制器 → FT6146 → GPIO1 → NVIC。
 
-被 notes/qtest-sifli.sh 的第 13 项调用。单独跑也可以：
+被 notes/qtest-sifli.sh 的第 17 项调用。单独跑也可以：
 
     python3 notes/qtest-touch.py [构建目录]
 
@@ -46,6 +46,23 @@ GPIO_ISR = 0x4c          # W1C: 锁存的中断状态
 
 TOUCH_PIN = 31
 TOUCH_BIT = 1 << TOUCH_PIN
+
+# GPIO1 的中断线接在 NVIC 的 84 号上（GPIO1_IRQn，register.h:120）。
+#
+# 想看的是"这条线有没有到 NVIC"，但 qtest 够不着那么细：这颗 CPU 有 TrustZone
+# （cortex-m33，真机上异常日志写的是 "pending secure exception 100"），中断默认
+# 定位到 Secure，而 qtest 走的是**非安全**访问 —— NVIC 里凡是和某个具体向量
+# 有关的读，都会被 hw/intc/armv7m_nvic.c 里那句 `attrs.secure || s->itns[vec]`
+# 滤成 0（ISPR 如此，ISER 的写、ITNS 的写也一样被挡）。
+#
+# 只有 ICSR.ISRPENDING 不带这层过滤：nvic_isrpending() 直接遍历 vectors[].pending，
+# 不看 itns。所以这里退而求其次，问"有没有外部中断挂起"。
+#
+# 代价是它钉不住号：IRQ 号写错但仍是条合法的线（比如写成 50），脉冲照样落到
+# 向量 66 上，这一位还是 1。**号的对错由 verify-sifli.sh 的 [14] 钉** —— 那边
+# 跑真固件、真 CPU 取向量 100，号错了"Touch down"就永远不出现。两条合起来才完整。
+NVIC_ICSR = 0xE000ED04
+ICSR_ISRPENDING = 1 << 22
 
 I2C1_BASE = 0x5009c000
 I2C_CR = 0x00
@@ -197,17 +214,23 @@ def mice_with_geometry(geom):
             proc.kill()
 
 
-def ft6146_read(qt, reg, length):
+def ft6146_read(qt, reg, length, mid_check=None):
     """照抄驱动 read_regs()：写寄存器指针，STOP，再重新 START 读。
 
     指针要跨这两次传输活下来（中间隔着 STOP），所以这一串同时也在验
     FT6146 的寄存器指针语义——写错了读回来全是状态寄存器那一个字节。
+
+    mid_check 在两段之间被调一次：那一瞬数据还没被读走，中断线应当还压着，
+    所以是观察"写传输的 STOP 有没有误松线"的唯一时机。
     """
     qt.writel(I2C1_BASE + I2C_DBR, (FT6146_ADDR << 1))
     qt.writel(I2C1_BASE + I2C_TCR, TCR_START)
     qt.writel(I2C1_BASE + I2C_DBR, reg)
     qt.writel(I2C1_BASE + I2C_TCR, TCR_TB)
     qt.writel(I2C1_BASE + I2C_TCR, TCR_STOP)
+
+    if mid_check is not None:
+        mid_check()
 
     qt.writel(I2C1_BASE + I2C_DBR, (FT6146_ADDR << 1) | 1)
     qt.writel(I2C1_BASE + I2C_TCR, TCR_START)
@@ -293,8 +316,25 @@ def main():
         check("复位后 TD_STATUS 为 0", 0, data[FT6146_TD_STATUS])
 
         print("  [17b] 注入一次按下：下降沿被锁存")
+        # 先证明"注入前没有别的外部中断挂着"：ICSR.ISRPENDING 对任何外部
+        # 向量都置位，不看具体是 84。少了这一条，GPIO1→NVIC 断掉但别的线
+        # 恰好挂着时，下面那条会假绿。
+        check("注入前 NVIC 没有外部中断挂起", 0,
+              qt.readl(NVIC_ICSR) & ICSR_ISRPENDING)
         qmp.touch(x=120, y=200, down=True)
         check("ISR 锁存 PA31", TOUCH_BIT, qt.readl(GPIO_BASE + GPIO_ISR))
+
+        # 到这里 GPIO 该把自己的 IRQ 线拉起来了，NVIC 那一头应当挂起。qtest
+        # 跑的是 -accel qtest（accel/dummy-cpus.c 的假 vCPU），一条 guest 指令
+        # 都不执行，所以"CPU 有没有取异常"看不到 —— 但它前面那一步看得到：
+        # NVIC 收到 GPIO 的输出线后无条件置 pending（do_armv7m_nvic_set_pending
+        # 里外部中断直接走到 vec->pending = 1），而"有没有挂起"能读出来。
+        #
+        # 这一条补的是真空缺：机器里 sysbus_connect_irq 断掉、GPIO 的
+        # qemu_set_irq 不驱动，[17a]~[17f] 全部照样绿 —— 它们读的都是 GPIO
+        # 自己的 ISR/DIR 和 FT6146 的 DBR，跟输出线无关。
+        check("GPIO 的中断线到了 NVIC（有外部中断挂起）", ICSR_ISRPENDING,
+              qt.readl(NVIC_ICSR) & ICSR_ISRPENDING)
 
         print("  [17c] 固件清中断（W1C）；主机还没读，线还低着")
         qt.writel(GPIO_BASE + GPIO_ISR, TOUCH_BIT)
@@ -308,7 +348,14 @@ def main():
               qt.readl(GPIO_BASE + GPIO_ISR))
 
         print("  [17d] 主机读走状态：线松开，且读到的就是最新坐标")
-        data = ft6146_read(qt, 0x01, FT6146_READ_LEN)
+        # 写指针那段的 STOP 不能松线：数据还在寄存器里，主机一个字都还没读。
+        # 这条钉的是"读没读过状态"这个标志的作用域——它得属于一次传输，
+        # 上一次读留下的残留不能在这次写传输的收尾上被求值，否则每个
+        # read_regs() 都会在读之前先把线放开。
+        data = ft6146_read(qt, 0x01, FT6146_READ_LEN,
+                           mid_check=lambda: check(
+                               "写指针的 STOP 不松线", 0,
+                               qt.readl(GPIO_BASE + GPIO_DIR)))
         check("TD_STATUS 报 1 个触点", 1, data[FT6146_TD_STATUS])
         check("X = 300（最新那一次）", 300, ((data[2] & 0x0f) << 8) | data[3])
         check("Y = 200", 200, ((data[4] & 0x0f) << 8) | data[5])

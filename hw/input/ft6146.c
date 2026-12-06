@@ -55,8 +55,18 @@ static int ft6146_event(I2CSlave *i2c, enum i2c_event event)
     switch (event) {
     case I2C_START_SEND:
     case I2C_START_SEND_ASYNC:
-        /* A write opens with the register pointer. */
+        /*
+         * A write opens with the register pointer. It cannot have read the
+         * status register, so it also retires the flag a previous read left
+         * behind: without that, this transfer's stop would be taken for "the
+         * host has taken the data" and release the line here, before the read
+         * that follows the pointer write has returned anything. Every
+         * read_regs() issues a write first, so the line would be let go on
+         * all but the very first read -- and a touch arriving in that window
+         * would look like a fresh edge.
+         */
         s->addr_phase = true;
+        s->saw_status = false;
         break;
     case I2C_START_RECV:
         s->saw_status = false;

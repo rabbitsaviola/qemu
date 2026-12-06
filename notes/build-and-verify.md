@@ -10,7 +10,7 @@
 | 文件 | 用途 |
 |---|---|
 | `build-sifli.sh` | 本地构建（configure 过就跳过，日常只跑 ninja） |
-| `verify-sifli.sh` | 一条命令跑完十三项检查，退出码可直接进 CI |
+| `verify-sifli.sh` | 一条命令跑完十四项检查，退出码可直接进 CI |
 | `qtest-sifli.sh` | 单独验外设写路径，被 verify 的第 7 项调用 |
 | `qtest-touch.py` | `qtest-sifli.sh` 的第 [17] 项：触控链，要 qtest 和 QMP 交错 |
 | `peripherals.md` | 外设模型是怎么设计的、怎么加新的 |
@@ -683,7 +683,10 @@ SIFLI_REAL_FW=- bash notes/verify-sifli.sh       # 跳过固件那一项
 
 第 10、11 项各自要一个例程固件，路径不合适就用 `SIFLI_EZIP_FW=` / `SIFLI_EPIC_FW=`
 覆盖（`SIFLI_EZIP_TOOL=` 指宿主的 `ezip_linux`）；第 12 项要 56x 的 EPIC 固件，
-用 `SIFLI_EPIC56_FW=` 覆盖。固件或工具不在就整项 `[SKIP]`，不会假装通过。
+用 `SIFLI_EPIC56_FW=` 覆盖；第 13 项要两份 56x tick 固件，用
+`SIFLI_TICK56_FW_HCLK=` / `SIFLI_TICK56_FW_REFCLK=` 覆盖；第 14 项（触控）要
+rt_driver 固件，用 `SIFLI_RTDRV_FW=` 覆盖。固件或工具不在就整项 `[SKIP]`，
+不会假装通过。
 
 `verify-sifli.sh` 到真实板子固件为止。模型本身另有两个脚本，都是同一个口径
 （全过退出码 0，缺资产 `[SKIP]` 不算失败）：
@@ -703,7 +706,7 @@ qtest 全套约 5 秒。QEMU 的 qtest 会话不认 `quit`：命令跑完后进�
 带 ezip-tool 的会话上要 25 秒才退）。`SIFLI_QTEST_TIMEOUT` /
 `SIFLI_QTEST_TOOL_TIMEOUT`（默认 1/30 秒）只是模型挂死时的兜底，不要改回 30/90 秒。
 
-十三项检查，全部通过退出码 0，可直接进 CI：
+十四项检查，全部通过退出码 0，可直接进 CI：
 
 | # | 检查 | 性质 |
 |---|---|---|
@@ -720,18 +723,31 @@ qtest 全套约 5 秒。QEMU 的 qtest 会话不认 `quit`：命令跑完后进�
 | 11 | EPIC 例程混合出来的像素对 | 结果正确性 |
 | 12 | 56x EPIC 例程：ramless DPI 帧画到屏上，像素对 | 结果正确性 |
 | 13 | 56x 真固件 tick 双路（HCLK / FREQ_SCALING），3 秒约 3000 拍 | 结果正确性 |
+| 14 | rt_driver 例程：注入的触摸经 **GPIO1 → NVIC 84 → ISR** 报出坐标 | 结果正确性 |
 
 **第 9 项才是关键。** 第 6–8 项都够不着 HAL：第 6、7 只读几个寄存器，
 **模型写错了照样能过**——`peripherals.md` §12.2 那个 DWT 映射错位的坑就骗过了
 它们全部。只有 SDK 原样构建的真实板子固件、一行不改地跑到 `main()`，才能证明
 整个 HAL 真的在模型上跑起来了——时钟树、电源、RTC、MPI、音频、控制台，整条链路。
-第 10–13 项再用例程自带的结果验一遍**算得对不对**。第 12 项另外盖住 56x 独有的
+第 10–14 项再用例程自带的结果验一遍**算得对不对**。第 12 项另外盖住 56x 独有的
 ramless DPI 帧路径：PTC1 不报帧完成中断的话，固件的 `draw_core()` 会超时断言。
-第 13 项用 `rt_tick` 的墙钟速率钉住 56x 的两条 tick 时钟路径。
+第 13 项用 `rt_tick` 的墙钟速率钉住 56x 的两条 tick 时钟路径。第 14 项（触控）
+验的是 GPIO1 PA31 → NVIC 84 → ISR 这一跳，见下段。
 
 **第 8 项补的是第 6、7 项够不着的另一半**：寄存器读写对，不等于像素出去了。
 它往显存放一块已知颜色、START、再让 monitor `screendump` 截图，然后解 PPM
 断言具体像素。不需要固件、不需要 SDL，所以进 CI。
+
+**第 14 项补的是 qtest 够不着的最后一跳。** 触控链的后半截是 GPIO1 的输出线 →
+NVIC 第 84 号线 → CPU 取异常。第 7 项里跑的 `qtest-touch.py` 用的是 `-accel qtest`
+的假 vCPU，一条 guest 指令都不执行，"CPU 取不取异常"它结构上看不到；它能读到
+NVIC 的"有外部中断挂起"（`ICSR.ISRPENDING`），但具体**是哪条线**也被 TrustZone
+挡着——这颗 cortex-m33 有安全扩展，中断默认定位到 Secure，而 qtest 是非安全访问，
+凡带向量号的 NVIC 读写（ISPR、ISER、ITNS）都会被 `attrs.secure || itns[vec]` 滤成
+0。所以第 14 项跑真固件、真 CPU 取向量 100（16 + 84），断言串口出
+`Touch down [120,200]`：**IRQ 号写错、`sysbus_connect_irq` 断掉、`qemu_set_irq`
+不驱动，这行都不会出现**，而固件其余部分照跑（LCD 刷新、`__main loop__` 都在），
+不看这一行是发现不了的。
 
 不跑脚本时手工至少查这几条：
 

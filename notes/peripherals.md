@@ -1200,10 +1200,22 @@ Touch up   [300,400]
 > 200 ms 就会多出一行 `Touch up`——上面日志的第二行就是这么来的（注入脚本两步
 > 之间停 2 s），是驱动干的，不是模型。把 dwell 压到 200 ms 以内它就没了。
 
-不用固件也能验：`qtest-sifli.sh` 第 [17] 段把这条链从总线一路走到 NVIC 逐环钉死
-（PA31 空闲高、下降沿锁存、W1C 清位、主机没读走之前不再产生边沿、读走后松开、
-抬起后 TD_STATUS 归零）。这一项要 qtest 和 QMP 两个协议交错，写不成 bash，单独
-放在 `notes/qtest-touch.py`。
+`qtest-sifli.sh` 第 [17] 段的 `qtest-touch.py` 钉前半截：PA31 空闲高、下降沿锁存、
+W1C 清位、主机没读走之前不再产生边沿、写指针那段传输的 STOP 不松线、读走后松开、
+抬起后 TD_STATUS 归零，外加"GPIO 的中断线到了 NVIC"。这一项要 qtest 和 QMP 两个
+协议交错，写不成 bash，单独放在 `notes/qtest-touch.py`。
+
+**但最后一跳它钉不住，别指望它。** 那个测试跑的是 `-accel qtest` 的假 vCPU
+（`accel/dummy-cpus.c`），一条 guest 指令都不执行，"CPU 取不取异常"结构上看不到；
+退一步想问"是哪条线"，又被 TrustZone 挡着——这颗 cortex-m33 有安全扩展，中断默认
+定位到 Secure，而 qtest 走非安全访问，带向量号的 NVIC 读写（ISPR 的读、ISER 和
+ITNS 的写）全被 `attrs.secure || itns[vec]` 滤成 0。它只能退到 `ICSR.ISRPENDING`
+（那一位 `nvic_isrpending()` 不看 itns），而那一问不出**号**。
+
+所以 IRQ 号 84 对不对，只能靠真固件验：`verify-sifli.sh` 第 [14] 项跑
+`example/rt_driver`（它的触控线程 `rt_device_set_rx_indicate` + `rt_sem_take` 真正
+等在中断上），从 monitor 注入一次按下，断言串口出 `Touch down [120,200]`。IRQ 号
+写错、`sysbus_connect_irq` 断掉、GPIO 的 `qemu_set_irq` 不驱动，这行都不会出现。
 
 ### 10.5 共用的一半，和让鼠标点得动的那一半
 

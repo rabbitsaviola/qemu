@@ -16,6 +16,7 @@
 #   SIFLI_EPIC_FW     EPIC 例程固件；传 "-" 跳过那一项
 #   SIFLI_EPIC56_FW   56x EPIC 例程固件；传 "-" 跳过那一项
 #   SIFLI_ARM_NM      arm-none-eabi-nm（要从固件里读 buffer2 的地址）
+#   SIFLI_RTDRV_FW    rt_driver 例程固件（触控中断链）；传 "-" 跳过那一项
 
 set -u
 
@@ -1067,6 +1068,109 @@ else
             fail "$name：3 秒只走了 $delta 拍（$t0 -> $t1），期望约 3000"
         fi
     done
+fi
+echo
+
+# ---------------------------------------- 14. 真实板子固件：触控中断链
+# 前三项真机固件都不碰触摸屏，触控那条链原本只有 qtest 在验 —— 而 qtest
+# 恰恰验不到它最后一跳。
+#
+# 链是这样：FT6146 把中断脚拉低 → GPIO1 的 PA31 锁下降沿 → NVIC 第 84 号线
+# （GPIO1_IRQn = 84，drivers/cmsis/sf32lb52x/register.h:120）→ CPU 取异常
+# 100（NVIC_FIRST_IRQ 16 + 84）→ 驱动 ISR 放信号量 → 触控线程读点 →
+# rt_kprintf("Touch down [x,y]")。这一段的后半截（GPIO 的输出线、NVIC 的
+# 接线、IRQ 号）在 qtest 里**结构上**看不到：qtest-touch.py 跑的是
+# -accel qtest，用的是 accel/dummy-cpus.c 的假 vCPU，一条 guest 指令都不执行，
+# 所以 NVIC 收没收到、CPU 取不取异常，它都无从观察。只有真固件跑真 CPU
+# 才能把这一跳钉住。
+#
+# 断言就是串口那行日志。IRQ 号写错、sysbus_connect_irq 断掉、GPIO 的
+# qemu_set_irq 不驱动，现象都是中断永远不来、这行永远不出现 —— 而固件其余
+# 部分照跑（LCD 刷新、__main loop__ 都在），所以不看这一行是发现不了的。
+#
+# 例程：example/rt_driver（README 说是"屏幕模组调试程序"），main() 起一个
+# 触控线程，rt_device_set_rx_indicate 挂回调、rt_sem_take 等中断，收到就打印。
+# 构建：
+#   cd <SDK>/example/rt_driver/project
+#   scons --board=sf32lb52-lcd_a128r16_hcpu -j8
+#
+# 触摸从 monitor 的 qom-set 注入（touch-x/touch-y/touch-down 是 ft6146 上
+# touch_panel_init 装的普通属性）。注入要等 tp_init 把中断脚挂上：
+# rt_touch_irq_pin_attach 在读完 ID 之后才调，所以等 "ft6146 id_L=" 这行。
+# 默认固件沿用 [9]–[11] 的 /mnt/e 树（这台机器上唯一带预编 main.elf 的）；
+# 用 ~/code/sifli-sdk 时要先 scons，并把 SIFLI_RTDRV_FW 指过去。
+echo "[14] 真实板子固件（sf32lb52-lcd_a128r16 rt_driver：触控中断链）"
+RTDRV_FW=${SIFLI_RTDRV_FW:-/mnt/e/code2/SiFli-SDK/example/rt_driver/project/build_sf32lb52-lcd_a128r16_hcpu/main.elf}
+if [ "$RTDRV_FW" = "-" ]; then
+    skip "按要求跳过"
+elif [ ! -f "$RTDRV_FW" ]; then
+    skip "固件不存在，先用 scons 构建：$RTDRV_FW"
+else
+    ser=$(mktemp)
+    mon=$(mktemp)
+    fifo=$(mktemp -u)
+    mkfifo "$fifo"
+
+    # 触控芯片是板子的事，machine 不建它 —— 那一行 -device 就是板级接线：
+    # 挂在 i2c1 上，中断接 GPIO1 的 PA31。和 [7] 里 qtest-touch.py 用的是同一条。
+    exec 3<>"$fifo"
+    timeout 120 "$BUILD/qemu-system-arm" -M sf32lb52x \
+        -display none -serial "file:$ser" -monitor stdio \
+        -device ft6146,id=touch,bus=i2c1,irqchip=gpio1,irq-pin=31 \
+        -kernel "$RTDRV_FW" < "$fifo" > "$mon" 2>&1 &
+    qpid=$!
+
+    seen_id=0
+    for _ in $(seq 1 900); do
+        if grep -q 'ft6146 id_L=' "$ser" 2>/dev/null; then
+            seen_id=1
+            break
+        fi
+        kill -0 "$qpid" 2>/dev/null || break
+        sleep 0.1
+    done
+
+    # 只有见到 attach 之前的那行日志才注入：IRQ 引脚是在 id_L 之后才接上
+    # 的，提前把线拉低会让边沿丢在 PA31 配好之前，看起来像"中断没来"。
+    if [ "$seen_id" -eq 1 ]; then
+        # attach 紧跟在那行日志后面，留一点余量再注入，免得赶在它前面
+        sleep 1
+
+        # 先给坐标再按下：坐标只在按下时随寄存器一起发布。
+        {
+            printf 'qom-set /machine/peripheral/touch touch-x 120\n'
+            printf 'qom-set /machine/peripheral/touch touch-y 200\n'
+            printf 'qom-set /machine/peripheral/touch touch-down true\n'
+        } >&3
+
+        for _ in $(seq 1 100); do
+            grep -q 'Touch down \[120,200\]' "$ser" 2>/dev/null && break
+            kill -0 "$qpid" 2>/dev/null || break
+            sleep 0.1
+        done
+    fi
+
+    printf 'quit\n' >&3
+    wait "$qpid" 2>/dev/null
+    exec 3>&-
+    rm -f "$fifo"
+
+    out=$(sed 's/\x1b\[[0-9;]*m//g' "$ser")
+    rm -f "$ser" "$mon"
+
+    # 坐标也一起断言：只认 "有触摸" 的话，寄存器里报的是别的点也照样过。
+    if [ "$seen_id" -ne 1 ]; then
+        fail "等不到 'ft6146 id_L='，没有注入（链路可能还没初始化完）。串口最后几行："
+        echo "$out" | tail -6 | sed 's/^/         /'
+    elif echo "$out" | grep -q 'Touch down \[120,200\]'; then
+        pass "注入的按下经 GPIO1 PA31 → NVIC 84 → ISR → 信号量报出了坐标"
+    elif ! echo "$out" | grep -q 'touch_re: Opened'; then
+        fail "触控设备没打开，固件可能没起来。串口最后几行："
+        echo "$out" | tail -6 | sed 's/^/         /'
+    else
+        fail "触控设备开了，但中断没来（没看到 'Touch down [120,200]'）。串口最后几行："
+        echo "$out" | tail -6 | sed 's/^/         /'
+    fi
 fi
 echo
 
