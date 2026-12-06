@@ -59,13 +59,20 @@ static void sifli_i2c_do_tcr(SifliI2CState *s, uint32_t cmd)
         bool is_recv = s->regs[SIFLI_I2C_DBR] & 1;
 
         if (i2c_start_transfer(s->bus, addr, is_recv) != 0) {
-            /* Nobody answered. The HAL's error paths key off BED. */
-            sr |= SIFLI_I2C_SR_BED;
+            /*
+             * Nobody answered. BED is what the HAL's poll checks, and it
+             * only reaches that check while TE is clear. A TE left behind by
+             * an earlier transfer must not survive either: the poll would
+             * then end successfully, clear BED, and hand the data bytes to a
+             * transfer that was never established -- their polls run to the
+             * HAL timeout instead of failing at once.
+             */
+            sr = (sr & ~SIFLI_I2C_SR_TE) | SIFLI_I2C_SR_BED;
         } else {
             s->active = true;
             s->recv = is_recv;
+            sr |= SIFLI_I2C_SR_TE;
         }
-        sr |= SIFLI_I2C_SR_TE;
     } else if (cmd & SIFLI_I2C_TCR_TB) {
         if (s->active) {
             if (s->recv) {

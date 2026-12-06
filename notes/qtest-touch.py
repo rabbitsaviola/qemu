@@ -76,6 +76,10 @@ TCR_START = 1 << 1
 TCR_STOP = 1 << 2
 TCR_NACK = 1 << 3
 
+I2C_SR_TE = 1 << 6
+I2C_SR_BED = 1 << 10
+I2C_SR_MSD = 1 << 12
+
 FT6146_ADDR = 0x38
 # 驱动读的就是这么长：read_regs(0x01, 2 + 6 * MAX_POINT_NUM)，MAX_POINT_NUM=2。
 # 第一个字节是 reg 0x01，第二个才是 TD_STATUS。
@@ -377,12 +381,44 @@ def main():
         data = ft6146_read(qt, 0x01, FT6146_READ_LEN)
         check("TD_STATUS 回到 0", 0, data[FT6146_TD_STATUS])
 
-        print("  [17g] 没挂面板的 I2C2 上，地址没人应答")
-        # 同一条总线上没有从机时 START 必须报 BED，不然固件会一直等 RF。
+        print("  [17g] 地址阶段：ACK 置 TE，NACK 置 BED 并清掉 TE")
+        # SR 是 W1C，前面 ft6146_read() 的读写都留下了 TE。不清掉的话，
+        # 下面那一读证明不了"这次 START 置了 TE"。
+        qt.writel(I2C1_BASE + I2C_SR, I2C_SR_TE | I2C_SR_BED | I2C_SR_MSD)
+        qt.writel(I2C1_BASE + I2C_DBR, (FT6146_ADDR << 1))
+        qt.writel(I2C1_BASE + I2C_TCR, TCR_START)
+        sr = qt.readl(I2C1_BASE + I2C_SR)
+        check("有从机应答时 START 置 TE(bit6)", I2C_SR_TE, sr & I2C_SR_TE)
+        check("有从机应答时不置 BED(bit10)", 0, sr & I2C_SR_BED)
+        qt.writel(I2C1_BASE + I2C_TCR, TCR_STOP)
+
+        # HAL 的 I2C_WaitOnFlagAndDetectError 先等 TE，只有 TE 还是 0 才进
+        # 循环体查 BED/EBB。NACK 时留着 TE 的话，轮询带着"地址发出去了"的
+        # 假象退出、顺手清掉 BED，再把数据字节发给一条没建立的总线，每次
+        # 失败的 HAL 调用都要等满 5000 tick。lchspi 板的 AW32001 挂在 i2c2
+        # 而模型里没有它，开机因此多花约 27 秒。
+        #
+        # 在空控制器上 NACK 只能证明"TE 本来就是 0"。先做一次 ACK 的 START
+        # 把 TE 置上（STOP 不清它），再对没有从机的 0x50 START，才钉得住
+        # 清残留 TE 这一半；FT6146 只应 0x38。
+        qt.writel(I2C1_BASE + I2C_DBR, (FT6146_ADDR << 1))
+        qt.writel(I2C1_BASE + I2C_TCR, TCR_START)
+        qt.writel(I2C1_BASE + I2C_TCR, TCR_STOP)
+        qt.writel(I2C1_BASE + I2C_DBR, 0x50 << 1)
+        qt.writel(I2C1_BASE + I2C_TCR, TCR_START)
+        sr = qt.readl(I2C1_BASE + I2C_SR)
+        check("NACK 清掉上一次传输留下的 TE(bit6)", 0, sr & I2C_SR_TE)
+        check("NACK 时 SR 置 BED(bit10)", I2C_SR_BED, sr & I2C_SR_BED)
+
+        # i2c2 上没有任何从机，也就是固件遇到 AW32001 的那条路：复位后的
+        # 第一次 START 同样只报 BED。
         qt.writel(I2C2_BASE + I2C_DBR, (FT6146_ADDR << 1))
         qt.writel(I2C2_BASE + I2C_TCR, TCR_START)
-        check("I2C2 上无人应答，SR 置 BED(bit10)", 1 << 10,
-              qt.readl(I2C2_BASE + I2C_SR) & (1 << 10))
+        sr = qt.readl(I2C2_BASE + I2C_SR)
+        check("I2C2 上无人应答，SR 置 BED(bit10)", I2C_SR_BED,
+              sr & I2C_SR_BED)
+        check("无人应答时不置 TE(bit6)，HAL 才会落到错误检查上", 0,
+              sr & I2C_SR_TE)
 
         print("  [13h] 面板对窗口可见：报了尺寸才注册，且是绝对坐标")
         # 前端是 opt-in 的：芯片报了 max-x/max-y 才注册 handler，因为没
