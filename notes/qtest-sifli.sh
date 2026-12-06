@@ -1258,9 +1258,22 @@ echo "[18] EPIC：两代 variant 的解码与图层集合"
 epic_variant() {
     _m=$1; _base=$2; _extra=$3
     _r() { printf '0x%08x' $(( _base + $1 )); }
+    _cfg=0x20020000
     {
         echo 'write 0x20002000 0x4 0x00f800f8'
         echo 'write 0x20002004 0x4 0xe007e007'
+        case $_extra in
+        key52)
+            echo 'write 0x20002000 0x4 0xf800e007'  # 红、绿
+            echo "writel $(_r 0x05c) 0x0000ff00"    # L0_FILTER 绿
+            _cfg=0x40028000                         # ACTIVE|行距4|FILTER_EN(bit15)
+            ;;
+        key56)
+            echo 'write 0x20002000 0x4 0xf800e007'
+            echo "writel $(_r 0x05c) 0x0000ff00"
+            _cfg=0x20024000                         # ACTIVE|行距4|FILTER_EN(bit14)
+            ;;
+        esac
         echo "writel $(_r 0x018) 0x000000ff"      # CANVAS_BG  蓝
         echo "writel $(_r 0x010) 0x00000000"      # CANVAS_TL
         echo "writel $(_r 0x014) 0x00000001"      # CANVAS_BR
@@ -1279,7 +1292,7 @@ epic_variant() {
             echo "writel $(_r 0x098) 0x00000001"
             echo "writel $(_r 0x0a4) 0x20002004"
         fi
-        echo "writel $(_r 0x050) 0x20020000"      # L0  ACTIVE|行距 4
+        echo "writel $(_r 0x050) $_cfg"           # L0  ACTIVE|行距 4
         echo "writel $(_r 0x054) 0x00000000"
         echo "writel $(_r 0x058) 0x00000001"
         echo "writel $(_r 0x060) 0x20002000"
@@ -1289,13 +1302,15 @@ epic_variant() {
           -serial none \
       | grep -E '^OK' | tail -1
 }
-vals=$(printf '%s\n%s\n%s\n%s\n%s\n%s\n' \
+vals=$(printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
     "$(epic_variant sf32lb56x 0x40007000 none)" \
     "$(epic_variant sf32lb52x 0x50007000 none)" \
     "$(epic_variant sf32lb56x 0x40007000 l1)" \
     "$(epic_variant sf32lb52x 0x50007000 l1)" \
     "$(epic_variant sf32lb56x 0x40007000 l2)" \
-    "$(epic_variant sf32lb52x 0x50007000 l2)")
+    "$(epic_variant sf32lb52x 0x50007000 l2)" \
+    "$(epic_variant sf32lb56x 0x40007000 key56)" \
+    "$(epic_variant sf32lb52x 0x50007000 key52)")
 i=0
 check 0x00f800f8 "56x：L0 被激活（ACTIVE 在 bit29）"
 check 0x1f001f00 "52x：同一个 CFG，图层没被激活"
@@ -1303,6 +1318,8 @@ check 0xe007e007 "56x：L1 参与合成"
 check 0x1f001f00 "52x：没有 L1 这一层"
 check 0xe007e007 "56x：L2 参与合成"
 check 0x1f001f00 "52x：没有 L2 这一层"
+check 0xf8001f00 "56x：FILTER_EN 在 bit14，绿像素被抠掉"
+check 0xf8001f00 "52x：FILTER_EN 在 bit15，绿像素被抠掉"
 
 echo
 echo "[19] 56x ramless：PTC1 帧完成中断与 EXTDMA 图层指针"

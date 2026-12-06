@@ -676,6 +676,10 @@ HAL 的写法（`bf0_hal_epic.c:1897`、`:4025`）是：
 按低位在前打包，每行补齐到整字节。`A8` + `WIDTH=0` 是 HAL 用来画纯色 MONO 的
 特殊编码，此时不读内存、颜色取 `FILL`、覆盖度 255。L8 要调色板，仍未做。
 
+**`CFG.FILTER_EN` 是色键，不是缩放插值。** 它和该层的 `FILTER` 寄存器配合：
+源像素颜色等于 `FILTER[23:0]` 时整像素跳过、保留目标。这一位在 52x 是 bit15，
+56x 因为 FORMAT 少一位而在 bit14；两套 decode 各自读自己的位。
+
 ### 7.4 `CANVAS_BG` 的两个 bypass 位
 
 `BG_BLENDING_BYPASS`(bit24，SDK 里就是这个叠了两个 BG 的拼写)、

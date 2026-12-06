@@ -155,13 +155,7 @@ enum {
 #define EPIC_L_CFG_WIDTH_Msk        (0x1fffu << 16)
 #define EPIC_L_CFG_ACTIVE           BIT(30)
 #define EPIC_L_CFG_ALPHA_BLEND      BIT(31)
-/*
- * CFG.FILTER_EN only ever accompanies the FILTER register's RGB, which the
- * HAL uses to substitute a colour for the ones an A8/L8 source cannot carry
- * (bf0_hal_epic.c:3128). It is not a resampling filter: no register selects
- * an interpolation kernel for the scaler, so a scaled VL layer is sampled
- * nearest-neighbour.
- */
+/* CFG.FILTER_EN enables RGB colour-key rejection, not scaler interpolation. */
 #define EPIC_L_CFG_FILTER_EN        BIT(15)
 
 /*
@@ -187,6 +181,7 @@ enum {
 #define EPIC_L_CFG56_WIDTH_Msk      (0x1fffu << 15)
 #define EPIC_L_CFG56_ACTIVE         BIT(29)
 #define EPIC_L_CFG56_ALPHA_BLEND    BIT(30)
+#define EPIC_L_CFG56_FILTER_EN      BIT(14)
 /* In MISC_CFG rather than CFG, as on 52x. */
 #define EPIC_L_CFG56_MIRROR         BIT(2)
 

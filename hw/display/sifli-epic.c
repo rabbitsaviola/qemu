@@ -78,6 +78,7 @@ typedef struct EpicLayer {
     unsigned br_off;
     unsigned src_off;
     unsigned fill_off;
+    unsigned filter_off;    /* SIFLI_EPIC_<name>_FILTER */
     unsigned misc_off;      /* SIFLI_EPIC_<name>_MISC_CFG */
     bool transformable;     /* has the EXTENTS/ROT/SCALE block at all */
 
@@ -119,30 +120,33 @@ typedef struct EpicLayer {
  */
 static const EpicLayer epic_layers_52x[] = {
     { "L0", 1, SIFLI_EPIC_L0_CFG, SIFLI_EPIC_L0_TL_POS, SIFLI_EPIC_L0_BR_POS,
-      SIFLI_EPIC_L0_SRC, SIFLI_EPIC_L0_FILL, SIFLI_EPIC_L0_MISC_CFG,
-      false, 0, 0 },
+      SIFLI_EPIC_L0_SRC, SIFLI_EPIC_L0_FILL, SIFLI_EPIC_L0_FILTER,
+      SIFLI_EPIC_L0_MISC_CFG, false, 0, 0 },
     { "VL", 0, SIFLI_EPIC_VL_CFG, SIFLI_EPIC_VL_TL_POS, SIFLI_EPIC_VL_BR_POS,
-      SIFLI_EPIC_VL_SRC, SIFLI_EPIC_VL_FILL, SIFLI_EPIC_VL_MISC_CFG,
-      true, SIFLI_EPIC_VL_ROT_M_CFG1, SIFLI_EPIC_VL_SCALE_INIT_CFG1 },
+      SIFLI_EPIC_VL_SRC, SIFLI_EPIC_VL_FILL, SIFLI_EPIC_VL_FILTER,
+      SIFLI_EPIC_VL_MISC_CFG, true, SIFLI_EPIC_VL_ROT_M_CFG1,
+      SIFLI_EPIC_VL_SCALE_INIT_CFG1 },
 };
 
 static const EpicLayer epic_layers_56x[] = {
     { "L0", 1, SIFLI_EPIC_L0_CFG, SIFLI_EPIC_L0_TL_POS, SIFLI_EPIC_L0_BR_POS,
-      SIFLI_EPIC_L0_SRC, SIFLI_EPIC_L0_FILL, SIFLI_EPIC_L0_MISC_CFG,
-      false, 0, 0 },
+      SIFLI_EPIC_L0_SRC, SIFLI_EPIC_L0_FILL, SIFLI_EPIC_L0_FILTER,
+      SIFLI_EPIC_L0_MISC_CFG, false, 0, 0 },
     /*
      * L1 has no EXTENTS/ROT/SCALE block: it is a plain rectangle like L0, so
      * there is nothing to transform and no transform registers to name.
      */
     { "L1", 2, SIFLI_EPIC_L1_CFG, SIFLI_EPIC_L1_TL_POS, SIFLI_EPIC_L1_BR_POS,
-      SIFLI_EPIC_L1_SRC, SIFLI_EPIC_L1_FILL, SIFLI_EPIC_L1_MISC_CFG,
-      false, 0, 0 },
+      SIFLI_EPIC_L1_SRC, SIFLI_EPIC_L1_FILL, SIFLI_EPIC_L1_FILTER,
+      SIFLI_EPIC_L1_MISC_CFG, false, 0, 0 },
     { "L2", 3, SIFLI_EPIC_L2_CFG, SIFLI_EPIC_L2_TL_POS, SIFLI_EPIC_L2_BR_POS,
-      SIFLI_EPIC_L2_SRC, SIFLI_EPIC_L2_FILL, SIFLI_EPIC_L2_MISC_CFG,
-      true, SIFLI_EPIC_L2_ROT_M_CFG1, SIFLI_EPIC_L2_SCALE_INIT_CFG1 },
+      SIFLI_EPIC_L2_SRC, SIFLI_EPIC_L2_FILL, SIFLI_EPIC_L2_FILTER,
+      SIFLI_EPIC_L2_MISC_CFG, true, SIFLI_EPIC_L2_ROT_M_CFG1,
+      SIFLI_EPIC_L2_SCALE_INIT_CFG1 },
     { "VL", 0, SIFLI_EPIC_VL_CFG, SIFLI_EPIC_VL_TL_POS, SIFLI_EPIC_VL_BR_POS,
-      SIFLI_EPIC_VL_SRC, SIFLI_EPIC_VL_FILL, SIFLI_EPIC_VL_MISC_CFG,
-      true, SIFLI_EPIC_VL_ROT_M_CFG1, SIFLI_EPIC_VL_SCALE_INIT_CFG1 },
+      SIFLI_EPIC_VL_SRC, SIFLI_EPIC_VL_FILL, SIFLI_EPIC_VL_FILTER,
+      SIFLI_EPIC_VL_MISC_CFG, true, SIFLI_EPIC_VL_ROT_M_CFG1,
+      SIFLI_EPIC_VL_SCALE_INIT_CFG1 },
 };
 
 typedef struct EpicPixel {
@@ -162,6 +166,7 @@ typedef struct EpicLayerCfg {
     bool active;            /* CFG.ACTIVE: this layer is part of the job */
     bool alpha_sel;         /* take the alpha from CFG rather than the pixel */
     bool blend;             /* scale the pixel's own alpha by CFG.ALPHA */
+    bool filter_en;         /* CFG.FILTER_EN: reject the FILTER colour */
     bool mirrored;          /* MISC_CFG asks for a flip */
 } EpicLayerCfg;
 
@@ -778,6 +783,7 @@ static void epic_layer_decode_52x(uint32_t cfg, uint32_t misc,
     out->active = (cfg & EPIC_L_CFG_ACTIVE) != 0;
     out->alpha_sel = (cfg & EPIC_L_CFG_ALPHA_SEL) != 0;
     out->blend = (cfg & EPIC_L_CFG_ALPHA_BLEND) != 0;
+    out->filter_en = (cfg & EPIC_L_CFG_FILTER_EN) != 0;
     /*
      * On 52x the mirror bits live only in VL's MISC_CFG, and only the
      * transform unit reads them; L0's copy of the register has no bit here.
@@ -796,6 +802,7 @@ static void epic_layer_decode_56x(uint32_t cfg, uint32_t misc,
     out->active = (cfg & EPIC_L_CFG56_ACTIVE) != 0;
     out->alpha_sel = (cfg & EPIC_L_CFG56_ALPHA_SEL) != 0;
     out->blend = (cfg & EPIC_L_CFG56_ALPHA_BLEND) != 0;
+    out->filter_en = (cfg & EPIC_L_CFG56_FILTER_EN) != 0;
     out->mirrored = (misc & EPIC_L_CFG56_MIRROR) != 0;
 }
 
@@ -1007,6 +1014,15 @@ static void epic_draw_layer(SifliEpicState *s, const EpicLayer *l,
             if (!epic_read_pixel(src, lc.src_stride, x - lx0, y - ly0,
                                  lc.format, &px)) {
                 continue;
+            }
+
+            if (lc.filter_en) {
+                uint32_t filter = s->reg[l->filter_off / 4];
+                uint32_t rgb = (px.r << 16) | (px.g << 8) | px.b;
+
+                if (!(filter >> 24) && rgb == (filter & 0xffffff)) {
+                    continue;
+                }
             }
             a = epic_layer_alpha(s, l, &lc, &px);
 
