@@ -751,9 +751,22 @@ HAL 还把 `|sin|`/`|cos|` 强行放进 `VL_MISC_CFG` 的 `SIN_FORCE_VALUE`/
 与 `EPIC_VL_MISC_CFG_SIN_FRAC_BIT` 之差），符号由 `ROT_DEG` 的象限给。模型照
 这个读；只有 `DEG_FORCE` 没置时才退回去按角度现算。
 
-**采样是最近邻。** `VL_FILTER`/`CFG.FILTER_EN` 不是插值开关：那个 FILTER 寄存器
-装的是 R/G/B，HAL 用它给 A8/L8 源替换颜色（`bf0_hal_epic.c:3128`），寄存器图里
-没有任何选插值核的位。源坐标直接截断（`>> 16`），不四舍五入。
+**采样是双线性。** `VL_FILTER`/`CFG.FILTER_EN` 不是插值开关：那个 FILTER 寄存器
+装的是 RGB，作用是色键（源色等于它就跳过，见 §7.3）。反算保留 16.16 的小数
+部分：非旋转图层取 8 位权重、旋转图层取 12 位，每个轴分别对 2x2 采样做
+`(a*(D-w) + b*w + D/2)/D` 的定点混合。采样坐标夹在 `EXTENTS` 的
+`max_col/max_line` 内；旋转图层还要求完整的 2x2 足迹都在框内，否则该像素不画。
+
+**合成按 straight alpha。** 目标像素自带 alpha 时，混合要把它的覆盖率算进分母：
+
+```
+out_a   = a + dst_a * (255 - a) / 255
+out_rgb = (src * a * 255 + dst * dst_a * (255 - a)) /
+          (a * 255 + dst_a * (255 - a))
+```
+
+分母为 0（源和目标都全透明）时保留源色、不除。旧的逐通道 `/255` 只在目标
+alpha=255 时与它等价。
 
 **源外怎么办。** 只画 `EXTENTS` 框住的那块源区——它就是 HAL 裁好的
 `clip_area`，也是它交给 co-engine 的窗口边界（`bf0_hal_epic.c:3145`、

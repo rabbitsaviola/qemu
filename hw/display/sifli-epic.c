@@ -415,11 +415,19 @@ static void epic_composite(uint8_t *dst, unsigned o_format, unsigned format,
 {
     if (a != 255) {
         EpicPixel under = epic_decode_pixel(dst, o_format);
+        unsigned out_a = a + (under.a * (255 - a) + 127) / 255;
+        unsigned weight = under.a * (255 - a);
+        unsigned denominator = a * 255 + weight;
 
-        px.r = (px.r * a + under.r * (255 - a) + 127) / 255;
-        px.g = (px.g * a + under.g * (255 - a) + 127) / 255;
-        px.b = (px.b * a + under.b * (255 - a) + 127) / 255;
-        px.a = a + (under.a * (255 - a) + 127) / 255;
+        if (denominator) {
+            px.r = (px.r * a * 255 + under.r * weight + denominator / 2) /
+                   denominator;
+            px.g = (px.g * a * 255 + under.g * weight + denominator / 2) /
+                   denominator;
+            px.b = (px.b * a * 255 + under.b * weight + denominator / 2) /
+                   denominator;
+        }
+        px.a = out_a;
     } else if (format == EPIC_FMT_RGB565 || format == EPIC_FMT_RGB888) {
         /* No alpha channel in the source; the output has one. */
         px.a = 255;
@@ -675,9 +683,9 @@ static void epic_vl_transform_init(SifliEpicState *s, const EpicLayer *l,
  * pivot) + pivot) / factor, which is the placement the HAL's bounding box was
  * built around. The sampled point is truncated, not rounded.
  */
-static void epic_vl_transform_apply(const EpicVlTransform *t,
+static void epic_vl_transform_fixed(const EpicVlTransform *t,
                                     unsigned x, unsigned y,
-                                    int32_t *sx, int32_t *sy)
+                                    int64_t *sx, int64_t *sy)
 {
     int64_t rx = t->init_x + (int64_t)(x - t->lx0) * t->pitch_x;
     int64_t ry = t->init_y + (int64_t)(y - t->ly0) * t->pitch_y;
@@ -695,8 +703,19 @@ static void epic_vl_transform_apply(const EpicVlTransform *t,
         sx_16p16 = rx;
         sy_16p16 = ry;
     }
-    *sx = sx_16p16 >> 16;
-    *sy = sy_16p16 >> 16;
+    *sx = sx_16p16;
+    *sy = sy_16p16;
+}
+
+static void epic_vl_transform_apply(const EpicVlTransform *t,
+                                    unsigned x, unsigned y,
+                                    int32_t *sx, int32_t *sy)
+{
+    int64_t fx, fy;
+
+    epic_vl_transform_fixed(t, x, y, &fx, &fy);
+    *sx = fx >> 16;
+    *sy = fy >> 16;
 }
 
 /*
@@ -831,8 +850,8 @@ static const SifliEpicVariant epic_variant_56x = {
  * describes -- the same bound EPIC_CalcDecImgArea walks. Nothing outside it is
  * drawn.
  *
- * Sampling is nearest-neighbour: FILTER_EN is the monochrome colour
- * substitute, not an interpolation control (see the header).
+ * Memory layers interpolate colour and coverage independently. FILTER_EN
+ * controls colour-key rejection, not the sampling kernel.
  */
 static void epic_draw_layer_transformed(SifliEpicState *s, const EpicLayer *l,
                                         uint8_t *canvas, unsigned cx0,
@@ -872,23 +891,61 @@ static void epic_draw_layer_transformed(SifliEpicState *s, const EpicLayer *l,
     for (y = MAX(t.ly0, cy0); y <= MIN(ly1, cy0 + ch - 1); y++) {
         for (x = MAX(t.lx0, cx0); x <= MIN(lx1, cx0 + cw - 1); x++) {
             int32_t sx, sy;
+            int64_t fx, fy;
             EpicPixel px;
             uint8_t *dst;
             unsigned a;
 
-            epic_vl_transform_apply(&t, x, y, &sx, &sy);
+            epic_vl_transform_fixed(&t, x, y, &fx, &fy);
+            sx = fx >> 16;
+            sy = fy >> 16;
 
             /*
              * Only the region the HAL clipped -- and told the hardware about
              * through EXTENTS -- is drawn. Everything else is left as it was.
+             * A rotating layer also needs a complete 2x2 footprint inside it.
              */
             if (sx < 0 || sy < 0 || sx > (int32_t)max_col ||
-                sy > (int32_t)max_line) {
+                sy > (int32_t)max_line ||
+                (t.rotating && (sx >= (int32_t)max_col ||
+                                sy >= (int32_t)max_line))) {
                 continue;
             }
 
-            if (!epic_read_pixel(src, lc.src_stride, sx, sy, lc.format, &px)) {
-                continue;
+            {
+                unsigned bits = t.rotating ? 12 : 8;
+                unsigned denominator = (1u << bits) - 1;
+                unsigned wx = (fx & 0xffff) >> (16 - bits);
+                unsigned wy = (fy & 0xffff) >> (16 - bits);
+                EpicPixel samples[2][2] = { 0 };
+                unsigned ix, iy, channel;
+
+                for (iy = 0; iy < 2; iy++) {
+                    for (ix = 0; ix < 2; ix++) {
+                        epic_read_pixel(src, lc.src_stride,
+                                        (unsigned)MIN(sx + (int32_t)ix,
+                                                      (int32_t)max_col),
+                                        (unsigned)MIN(sy + (int32_t)iy,
+                                                      (int32_t)max_line),
+                                        lc.format, &samples[iy][ix]);
+                    }
+                }
+                /* Each axis rounds separately; rotation uses 12-bit weights. */
+                for (channel = 0; channel < sizeof(px); channel++) {
+                    unsigned top = (((uint8_t *)&samples[0][0])[channel] *
+                                    (denominator - wx) +
+                                    ((uint8_t *)&samples[0][1])[channel] * wx +
+                                    denominator / 2) / denominator;
+                    unsigned bottom =
+                        (((uint8_t *)&samples[1][0])[channel] *
+                         (denominator - wx) +
+                         ((uint8_t *)&samples[1][1])[channel] * wx +
+                         denominator / 2) / denominator;
+
+                    ((uint8_t *)&px)[channel] =
+                        (top * (denominator - wy) + bottom * wy +
+                         denominator / 2) / denominator;
+                }
             }
             a = epic_layer_alpha(s, l, &lc, &px);
 
@@ -1051,10 +1108,8 @@ static void epic_run(SifliEpicState *s)
     /*
      * The colour the canvas is cleared to, which is also the fill colour: an
      * opaque fill programs no layer at all, just CANVAS_BG and this
-     * rectangle. Either bypass bit says the canvas is meant to be read, not
-     * painted -- the copy path sets ALL_BLENDING_BYPASS and leaves a zero
-     * CANVAS_BG behind, so clearing would erase the destination it is about
-     * to read.
+     * rectangle. ALL_BLENDING_BYPASS preserves the destination, while
+     * BG_BLENDING_BYPASS excludes the constant background for alpha output.
      */
     bool clear_canvas = !(bg & (EPIC_CANVAS_BG_BG_BLENDING_BYPASS |
                                 EPIC_CANVAS_BG_ALL_BLENDING_BYPASS));
@@ -1111,6 +1166,10 @@ static void epic_run(SifliEpicState *s)
             return;
         }
 
+        if (!clear_canvas &&
+            !(bg & EPIC_CANVAS_BG_ALL_BLENDING_BYPASS)) {
+            memset(p, 0, row_bytes);
+        }
         if (clear_canvas) {
             unsigned x;
 
