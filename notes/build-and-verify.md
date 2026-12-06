@@ -700,7 +700,7 @@ rt_driver 固件，用 `SIFLI_RTDRV_FW=` 覆盖。固件或工具不在就整项
 
 | 脚本 | 段数 | 管什么 |
 |---|---|---|
-| `notes/qtest-sifli.sh` | 31 | 按人写的值敲寄存器，查模型**读写路径**。不需要 SDK，进 CI |
+| `notes/qtest-sifli.sh` | 37 | 按人写的值敲寄存器，查模型**读写路径**。不需要 SDK，进 CI |
 | `notes/realboard/run.sh` | 3 场景 | 真实板子固件，查 **HAL 自己算出来的寄存器**对不对。见 §2② |
 
 ```bash
