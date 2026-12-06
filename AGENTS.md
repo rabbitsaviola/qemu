@@ -78,3 +78,8 @@ a parallel set:
 - `.claude/agents/` contains `code-reviewer` (read-only) and `test-verifier`
   (mutation testing; it temporarily modifies source). At the end of a work unit,
   review first, then run mutation testing; do not run them in parallel.
+- Review the content before the commit that carries it, not after. The Stop
+  hook is only a backstop: it fires when a turn ends, by which time the commit
+  already exists, and it ignores uncommitted `notes/*.md` changes.
+- A docs-only change may skip `test-verifier`, but its commands, paths and
+  defaults still get a read: run or trace every example it gives.
