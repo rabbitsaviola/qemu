@@ -618,6 +618,26 @@ check 0x01234567 "52x+MPI2 NOR：裸镜像不受 PSRAM 大小截断"
 vals=$saved_vals
 i=$saved_i
 
+
+echo
+echo "[7f] EZIP：window-bytes 默认值"
+# 整屏表盘的压缩流超过 64 KiB，读源上限默认提到 1 MiB。这条只能从设备属性
+# 上读：qtest 协议看不到 QOM，所以另起一个 QMP 会话问（-accel qtest 是必须
+# 的，否则没有 -kernel 的 CPU 会撞 HardFault 把进程打死）。
+wb=$(printf '%s\n' \
+        '{"execute":"qmp_capabilities"}' \
+        '{"execute":"qom-get","arguments":{"path":"/machine/ezip","property":"window-bytes"}}' \
+        '{"execute":"quit"}' \
+    | timeout 10 "$QEMU" -M sf32lb52x -accel qtest -display none -serial none \
+          -qmp stdio 2>/dev/null \
+    | grep -o '"return": [0-9][0-9]*' | tail -1 | grep -o '[0-9]*$')
+if [ "${wb:-}" = "1048576" ]; then
+    printf '  [PASS] %-40s = %s\n' "window-bytes 默认 1 MiB" "$wb"
+else
+    printf '  [FAIL] %-40s 期望 1048576，实际 %s\n' \
+        "window-bytes 默认值" "${wb:-<无>}"
+    FAILED=$((FAILED + 1))
+fi
 echo
 echo "[8] EPIC：不透明填充"
 # HAL_EPIC_Fill 的 alpha==0xFF 那一路根本不配图层，只写 CANVAS_BG 和矩形，
@@ -1078,27 +1098,53 @@ else
     check 0x0 "缩放路径的遮罩外像素不画"
 fi
 
+
 echo
 echo "[9e] EZIP 调色板流：co-engine 恢复调色板 alpha"
 # 调色板流（类型 0x13）的颜色和 alpha 都在表里，索引流本身不带 alpha。厂商
 # 工具的 RGB565 输出会把两者都舍掉，所以模型给 co-engine 走 RGB888，并把
-# 调色板换成"灰度=alpha"再解一次取绿通道。用 SDK 手表资产 img_calendar
-# （88x88，17 项 B,G,R,A 调色板）：窗口取第 3 行、x=10..13，四项的 alpha
-# 依次是 0/51/119/119，颜色都是 (255,254,254)。黑底上 co-engine 按像素
-# alpha 混出 0x0000/0x3186/0x73ae/0x73ae；若不恢复 alpha，这一行会整块
-# 变成不透明白色。
-WATCH_IMG=$SDK/example/multimedia/lvgl/watch_v9/project/build_sf32lb52-lcd_n16r8_hcpu/src/resource/images/common/ezip/img_calendar.tmp.c
-if [ ! -x "$TOOL" ] || [ ! -r "$WATCH_IMG" ]; then
-    echo "  [SKIP] 缺 $TOOL 或手表调色板资产，设 SIFLI_SDK 指向 SDK 根目录可打开"
+# 调色板换成"灰度=alpha"再解一次取绿通道。位流取自 SDK 手表资产
+# img_calendar（88x88，17 项 B,G,R,A 调色板），内嵌在这里是为了不依赖
+# SDK 的生成目录。窗口取第 3 行、x=10..13，四项的 alpha 依次是 0/51/119/119。
+# 第 1 项在运行前改成 (B=0,G=0,R=0xff, a=0x33)，这一格必须混成红色，
+# 调色板通道顺序反了会变成蓝色；其余两项颜色 (255,254,254) 混成 0x73ae。
+# 黑底上应得到 0x0000/0x3000/0x73ae/0x73ae；不恢复 alpha 则整行不透明白。
+if [ ! -x "$TOOL" ]; then
+    echo "  [SKIP] 缺 $TOOL，设 SIFLI_SDK 指向 SDK 根目录可打开"
 else
-    pal_hex=$(strip_array "$WATCH_IMG")
-    pal_len=$(( ${#pal_hex} / 2 ))
-    if [ "$pal_len" -ne 686 ]; then
-        printf '  [FAIL] %-40s = %s\n' "调色板资产长度" "$pal_len"
+    pal_hex=$(cat <<'HEX'
+000002ad130820000058005800110000ffffff00fefeff33fefeff77fefeff44
+fefeff00fefeff55fefefffffefeffeefefeffbbfefeffddfefeff99fefeff11
+fefeff66fefeff22fefeff88fefeffaafefeffcced99619aa3200c8625888228
+72ffd3ae55412041b46e9fe9ee907f33ca6b9a7c09419b6a943100e08bb1f69e
+b1658d0010eb1f149877b1f5b2607d743b64c1ac7b647970f30c2c3e05e63f00
+569f024b770bb661bf44a8cdadd26530b11acae0b6822bb8821f81899e7ea18d
+5c00bf6715fc15e05a20155cc1ff1518b09d5c52e5d94dfd73f3f197827fe0d4
+c49f81873c78558f3b1ce84ba752bddfbd2c1cf3317e59fbd07e0b78324a7f00
+2ce625f7e66f83b56b363cf3d282bd09f65392252f43d7b36be045d053e4711f
+5758fc735e8fddc28f80da020fc166734fdabda25a5f973dca1fdf1e6a35055e
+d749f0ef8346c7512cd944dc93dad8879d8cc06312428efcd32a6e9068db5a1f
+89c02689a06b7581bc442e7f43404660bb5ff21923522573f93bc806e50e3943
+30f2f93b46f631010bc4a19cf3ebd3fad336471ed24890e0632b48df26322ff3
+9e513bbf6d4ec1ad138612a8917424d947a200de94357bac20d4bc9420118902
+78c9b182a0d465109223cc56234d3405700b710c943df4116cf2d2815ded4011
+9cd8c2d04405764332b4b19be0974aec8452bb7a18f609d5dc04af3ef6a01335
+5a96383cdc05cfbbc0e6292c204823dc09022ccff6562fdde01f8a7b49f8a2d1
+04b82f3b1cfcaca1331a35cc4d2429f82416474f3b7ab677b769a6389538c561
+410482302a1907d12e3dc1ecc51680839717569a65e6dbc73f013024df13a6ec
+5ca1c779135b003637e7d7dcc0a24788c1e3556edcf52f0c2cead6678a1b6016
+07f2fc84706b766343198b3afeb5d94d7330521e8d36322b67401bc93b632cbf
+743aa91f19abe5ed0fe49d6d4f
+HEX
+)
+    pal_hex=$(echo "$pal_hex" | tr -d ' \n')
+    if [ "${#pal_hex}" -ne 1370 ]; then
+        printf '  [FAIL] %-40s = %s\n' "调色板位流长度" "${#pal_hex}"
         FAILED=$((FAILED + 1))
     else
         out9d=$(printf '%s\n' \
-                "write 0x20004000 $pal_len 0x$pal_hex" \
+                "write 0x20004000 685 0x$pal_hex" \
+                'write 0x20004014 4 0x0000ff33' \
                 'writel 0x50006004 0x20004000' \
                 'writel 0x5000600c 0x00000000' \
                 'writel 0x50006014 0x000a0003' \
@@ -1120,16 +1166,15 @@ else
                   -display none -serial none -accel qtest)
         got=$(echo "$out9d" | grep '^OK 0x' | tail -1 \
               | sed 's/^OK //')
-        if [ "$((${got:-0}))" -eq "$((0x00008631ae73ae73))" ]; then
-            printf '  [PASS] %-40s = %s\n' "调色板 alpha 恢复后逐像素合成" "$got"
+        if [ "$((${got:-0}))" -eq "$((0x00000030ae73ae73))" ]; then
+            printf '  [PASS] %-40s = %s\n' "调色板 alpha 与通道顺序" "$got"
         else
-            printf '  [FAIL] %-40s 期望 0x00008631ae73ae73，实际 %s\n' \
-                "调色板 alpha 恢复" "${got:-<无>}"
+            printf '  [FAIL] %-40s 期望 0x00000030ae73ae73，实际 %s\n' \
+                "调色板 alpha 与通道顺序" "${got:-<无>}"
             FAILED=$((FAILED + 1))
         fi
     fi
 fi
-
 echo
 echo "[10] LCDC：命令路径（控制器问面板「你是谁」）"
 # 这一串完全照抄 co5300.c 的 LCD_ReadID()：

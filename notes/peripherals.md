@@ -539,7 +539,7 @@ HAL 有两条路，等的**不是同一个寄存器**：
 所以模型是 `inflateInit2(&z, -15)`：喂一个完整的 gzip 流给它反而会解错，
 这一点和硬件一致。
 
-读取上界是设备属性 `window-bytes`（默认 64 KiB），再被夹到源地址所在内存
+读取上界是设备属性 `window-bytes`（默认 1 MiB），再被夹到源地址所在内存
 区域的末尾。这里有个 `address_space_translate()` 的坑：**它的 `len` 是入出
 参**，进来是调用者的上界、出去被 `physmem.c:395` 夹到区域尾；不初始化就拿
 栈上的垃圾去夹，结果是随机的 `len == 0`。
@@ -1646,8 +1646,8 @@ GPIO2 的中断在 HCPU 上走另一套 `_EXT` 寄存器，读到的是 0——�
   `middleware/ezipa_dec/ezipa_dec.c:237`、`middleware/lvgl/lv_drivers/lv_gpu.c:115`、
   `middleware/lvgl/lv_drivers_v9/sifli/lv_draw_epic_img.c:212` 都设
   `EPIC_INPUT_EZIP`。
-- **图层遮罩还没有真机证据。** §7.3 的 `MASK_*` 只由 qtest [23] 钉住
-  （A8/A4、OVERWRITE、矩形起算点和每层使能位）；`rotate_and_mask_demo()`
+- **图层遮罩还没有真机证据。** §7.3 的 `MASK_*` 只由 qtest [23]/[8e]/[9b]/[9d]
+  钉住（A8/A4、OVERWRITE、矩形起算点和每层使能位）；`rotate_and_mask_demo()`
   把结果打到 LCD 上，不打印校验和，抓不到逐像素对照。
 - **显示通路没在真的 SDL 窗口里用眼睛看过。** 像素是 `-display none` +
   `screendump` 解 PPM 验的（`notes/build-and-verify.md` §2③），窗口本身没开过。
