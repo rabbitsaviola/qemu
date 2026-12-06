@@ -1233,6 +1233,14 @@ HAL 几乎不直接写 `DIR`/`DOR`。它写**别名**：`DOESR`/`DOECR` 管输�
 `PAD_PA31 → GPIO_A31`（CTP_INT）、`PAD_PA30 → I2C1_SCL`、`PAD_PA33 → I2C1_SDA`；
 触摸驱动的 `TOUCH_IRQ_PIN` 默认也是 31。
 
+换一块板子，这几个脚会变：lchspi-ulp 的 `sf32lb52-lchspi-ulp_base` 把 I2C1
+放在 `PAD_PA33`（SDA）和 `PAD_PA37`（SCL），触控中断是 PA41
+（`TOUCH_IRQ_PIN=41`），`PA30` 是传感器电源。**pinmux 本身没有模型**：机器
+没有给 PINMUX 建内存区域，固件写下去被直接丢掉、读回 0（`HAL_PIN_Select()`
+的读-改-写看到的也是 0）。I2C 控制器和 GPIO 的模型不经过 pad，所以对 QEMU
+来说真正要跟着板子改的只有两件事——控制器（两块板都是 `i2c1`）和 `irq-pin`
+（31 还是 41）。
+
 **这些都不在 machine 里。** 芯片挂哪条总线靠 `bus=`；中断线靠两个属性，
 因为**命令行没法把两个器件的 GPIO 线连起来**——`qdev_connect_gpio_out()` 是
 C 接口，`-device` 里没有对应写法。所以芯片自己在 realize 里接（照抄
