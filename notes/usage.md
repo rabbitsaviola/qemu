@@ -1,14 +1,21 @@
 # machine 与外设用法
 
-属性全集和默认值以 `-M <machine>,help` / `-device <device>,help` 为准；本文
-只列常用组合和板级接线。地址、IRQ、寄存器语义见 `peripherals.md`。
+属性全集和默认值以 `-M <machine>,help` / `-device <device>,help` 为准
+（`ft6146` 的 `address` 是例外，见下）；本文只列常用组合和板级接线。地址、
+IRQ、寄存器语义见 `peripherals.md`。
 
 ## 快速开始
 
-52x（QSPI 面板，板子 `sf32lb52-lcd_a128r16`）：
+先准备能跑这两台 machine 的二进制，下面记作 `$QEMU`：
 
 ```bash
-qemu-system-arm -M sf32lb52x -device sifli-lcd-panel \
+QEMU=~/build-sifli-56x/qemu-system-arm     # 换成本地构建
+```
+
+52x（QSPI 面板，板子 `sf32lb52-lcd_a128r16`；固件先按 `build-and-verify.md` 构建）：
+
+```bash
+$QEMU -M sf32lb52x -device sifli-lcd-panel \
     -serial stdio -display sdl \
     -kernel <SDK>/example/rt_driver/project/build_sf32lb52-lcd_a128r16_hcpu/main.elf
 ```
@@ -16,7 +23,7 @@ qemu-system-arm -M sf32lb52x -device sifli-lcd-panel \
 56x（ramless DPI，板子 `sf32lb56-lcd_n16r12n1`）：
 
 ```bash
-qemu-system-arm -M sf32lb56x -serial stdio -display sdl \
+$QEMU -M sf32lb56x -serial stdio -display sdl \
     -kernel <SDK>/example/hal/epic/project/build_sf32lb56-lcd_n16r12n1_hcpu/main.elf
 ```
 
@@ -62,7 +69,8 @@ qemu-system-arm -M sf32lb56x -serial stdio -display sdl \
 
 - `bus`：I2C 总线名，形如 `i2c1`。
 - `irqchip` / `irq-pin`：中断脚落点；不写就是悬空。
-- `address`、`id-h` / `id-l`：从机地址和 ID（默认 0）。
+- `address`：从机地址（默认 `0x38`，即 SDK 的 `FT_DEV_ADDR`；help 显示的 0
+  是父类默认值，实例会覆盖）。`id-h` / `id-l` 默认 0。
 - `max-x` / `max-y`：面板坐标范围（默认 390/450）。
 
 注入触摸用 monitor 的 `qom-set`：
@@ -79,9 +87,9 @@ qom-set /machine/peripheral/touch touch-down true
 ## 查属性
 
 ```bash
-qemu-system-arm -M help
-qemu-system-arm -M sf32lb52x,help
-qemu-system-arm -M sf32lb56x,help
-qemu-system-arm -device ft6146,help
-qemu-system-arm -device sifli-lcd-panel,help
+$QEMU -M help
+$QEMU -M sf32lb52x,help
+$QEMU -M sf32lb56x,help
+$QEMU -device ft6146,help
+$QEMU -device sifli-lcd-panel,help
 ```
