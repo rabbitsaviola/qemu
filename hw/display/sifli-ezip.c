@@ -90,6 +90,16 @@ typedef struct EzipBuffer {
     size_t cap;
 } EzipBuffer;
 
+static void ezip_buffer_clear(EzipBuffer *b)
+{
+    g_free(b->data);
+    b->data = NULL;
+    b->len = 0;
+    b->cap = 0;
+}
+
+G_DEFINE_AUTO_CLEANUP_CLEAR_FUNC(EzipBuffer, ezip_buffer_clear)
+
 static bool ezip_buffer_reserve(EzipBuffer *b, size_t extra)
 {
     size_t need = b->len + extra;
@@ -479,8 +489,8 @@ out:
  * vendor decoder expands the indices, but its RGB565 output rounds the
  * palette colours and drops their alpha. For the co-engine, decode the
  * stream as RGB888 instead and recover the coverage from a second decode
- * whose palette entries are all grey at the entry's alpha, so its green
- * channel is the original alpha byte.
+ * whose palette entries carry the alpha in the green byte alone, so its
+ * green channel is the original alpha byte.
  *
  * The AHB path writes the hardware's own RGB565 pixels to memory, so it
  * stays on the single 565 decode.
@@ -783,7 +793,7 @@ static void ezip_run(SifliEzipState *s)
     unsigned mode = (para & EZIP_PARA_MOD_SEL) >> 1;
     /* Output to EPIC feeds the 2D pipeline's input instead of memory. */
     bool out_epic = !(para & EZIP_PARA_OUT_SEL);
-    EzipBuffer out = { 0 };
+    g_auto(EzipBuffer) out = { 0 };
     g_autofree uint8_t *in = NULL;
     size_t in_len;
     /* How much of the window was stream; the window itself when unknowable. */
