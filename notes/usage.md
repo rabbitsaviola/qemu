@@ -1,0 +1,87 @@
+# machine 与外设用法
+
+属性全集和默认值以 `-M <machine>,help` / `-device <device>,help` 为准；本文
+只列常用组合和板级接线。地址、IRQ、寄存器语义见 `peripherals.md`。
+
+## 快速开始
+
+52x（QSPI 面板，板子 `sf32lb52-lcd_a128r16`）：
+
+```bash
+qemu-system-arm -M sf32lb52x -device sifli-lcd-panel \
+    -serial stdio -display sdl \
+    -kernel <SDK>/example/rt_driver/project/build_sf32lb52-lcd_a128r16_hcpu/main.elf
+```
+
+56x（ramless DPI，板子 `sf32lb56-lcd_n16r12n1`）：
+
+```bash
+qemu-system-arm -M sf32lb56x -serial stdio -display sdl \
+    -kernel <SDK>/example/hal/epic/project/build_sf32lb56-lcd_n16r12n1_hcpu/main.elf
+```
+
+56x 的 DPI 屏没有 GRAM，LCDC/EPIC/ramless 在 machine 里接好，分辨率内建
+1024×600，不需要 `-device`。
+
+## machine 选项
+
+| 属性 | sf32lb52x | sf32lb56x | 说明 |
+|---|---|---|---|
+| `flash-base` | `0x10000000` | `0x14000000` | 启动存储基址 |
+| `flash-size` | 32 MiB | 16 MiB | XIP 窗口大小 |
+| `psram-size` | 16 MiB | 8 MiB | MPI1 PSRAM 大小 |
+| `mpi1-psram` | on | — | 52x 专有；`off` 把 MPI1 换成只读 NOR |
+| `ezip-tool` | 无默认 | 无默认 | `ezip_linux` 路径，私有 EZIP 格式才需要 |
+
+52x 默认把 MPI1 当 PSRAM：`flash-base` 同时是 CBUS 和 SBUS（`+0x5000_0000`）
+视图；`mpi1-psram=off` 时换成 NOR XIP，PSRAM 是另一块。
+
+56x 的 PSRAM 固定在 MPI1，flash 在 MPI3（`0x1400_0000`，SBUS 别名
+`0x6400_0000`）。`flash-base` 落进
+`(0x1000_0000 - flash-size, 0x1000_0000 + psram-size)` 会在启动时报错。
+
+## 显示
+
+52x 必须带 QSPI 面板，否则 LCDC 不知道分辨率，驱动也认不出屏：
+
+```bash
+-device sifli-lcd-panel                          # 默认 390×450
+-device sifli-lcd-panel,width=480,height=272
+```
+
+属性 `width` / `height` / `id` / `id-reg`：`id` 是面板 ID（默认 `0x331100`），
+`id-reg` 是读 ID 的寄存器号（默认 `4`）。
+
+## 触控
+
+触控芯片和接线是板子的事，整条链在命令行上拼：
+
+```bash
+-device ft6146,id=touch,bus=i2c1,irqchip=gpio1,irq-pin=31
+```
+
+- `bus`：I2C 总线名，形如 `i2c1`。
+- `irqchip` / `irq-pin`：中断脚落点；不写就是悬空。
+- `address`、`id-h` / `id-l`：从机地址和 ID（默认 0）。
+- `max-x` / `max-y`：面板坐标范围（默认 390/450）。
+
+注入触摸用 monitor 的 `qom-set`：
+
+```bash
+qom-set /machine/peripheral/touch touch-x 120
+qom-set /machine/peripheral/touch touch-y 200
+qom-set /machine/peripheral/touch touch-down true
+```
+
+等串口出现 `ft6146 id_L=` 再注入，否则中断脚还没接上；松开用
+`touch-down false`。
+
+## 查属性
+
+```bash
+qemu-system-arm -M help
+qemu-system-arm -M sf32lb52x,help
+qemu-system-arm -M sf32lb56x,help
+qemu-system-arm -device ft6146,help
+qemu-system-arm -device sifli-lcd-panel,help
+```
