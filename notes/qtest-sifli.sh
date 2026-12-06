@@ -732,9 +732,8 @@ else
                 'writel 0x5000600c 0x00000001' \
                 'writel 0x50006000 0x00000001' \
                 "b64read 0x20005000 $pix_len" \
-                quit \
-            | timeout 90 "$QEMU" -M "sf32lb52x,ezip-tool=$TOOL" -display none \
-                  -serial none -qtest stdio 2>/dev/null | tr -d '\r')
+            | qtest_run "$QTEST_TOOL_TIMEOUT" "sf32lb52x,ezip-tool=$TOOL" \
+                  -display none -serial none -accel qtest)
         # b64read 是这一轮里唯一带载荷的 OK（write/writel 只回 OK）。
         got=$(echo "$out9" | grep '^OK .' | tail -1 | sed 's/^OK //')
         if [ -z "$got" ]; then
@@ -800,9 +799,8 @@ else
             'writel 0x50007000 0x00000001' \
             'readl 0x200052b8' \
             'readl 0x200052bc' \
-            quit \
-        | timeout 90 "$QEMU" -M "sf32lb52x,ezip-tool=$TOOL" -display none \
-              -serial none -qtest stdio 2>/dev/null | tr -d '\r')
+        | qtest_run "$QTEST_TOOL_TIMEOUT" "sf32lb52x,ezip-tool=$TOOL" \
+              -display none -serial none -accel qtest)
     # 两个读的返回。这一轮没有别的载荷读，所以直接取最后两行。
     got0=$(echo "$out9b" | grep '^OK 0x' | tail -2 | sed -n '1p' | sed 's/^OK //')
     got1=$(echo "$out9b" | grep '^OK 0x' | tail -2 | sed -n '2p' | sed 's/^OK //')
@@ -887,8 +885,8 @@ else
             'readl 0x20005574' \
             'readl 0x20005578' \
             'readl 0x2000557c' \
-        | timeout 90 "$QEMU" -M "sf32lb52x,ezip-tool=$TOOL" -display none \
-              -serial none -qtest stdio 2>/dev/null | tr -d '\r')
+        | qtest_run "$QTEST_TOOL_TIMEOUT" "sf32lb52x,ezip-tool=$TOOL" \
+              -display none -serial none -accel qtest)
     vals=$(echo "$out9d" | grep '^OK 0x' | tail -4)
     i=0
     check 0xffc9ffc9 "源 28 铺成 x=56,57"
