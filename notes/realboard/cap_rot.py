@@ -77,6 +77,10 @@ def main():
                           % (src[:8].hex(), sum(1 for b in src if b)))
                 # 角度从寄存器取：marker 里的 N 不是度数。
                 theta = (ser.reg32(c.EPIC + 0x034) >> 2) & 0x1ff
+                if theta == 0:
+                    # 还没转起来的帧和 theta=0 的负对照完全一样，收下就失去
+                    # 区分度；继续等下一帧。
+                    continue
                 data = ser.read_frame(syms["buffer0"])
                 ok, n = c.rot_score(data, src, side, side, theta)
                 print("  try delay=%.2f pc=0x%x ROT_DEG=%d match=%d/%d = %.4f"

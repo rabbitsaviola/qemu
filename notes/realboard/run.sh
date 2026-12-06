@@ -77,6 +77,16 @@ run_scenario() {
         return
     fi
 
+    # 工作区跨轮保留；verify 会 glob 整个目录，上一轮失败留下的帧会让这一轮
+    # 判错。每个场景先清掉自己的旧产物。
+    case $tag in
+    rot)      rm -f "$WORK"/rot_deg*_buffer0.bin \
+                     "$WORK"/rot_deg*_regs.txt "$WORK"/shot_rot_deg*.ppm ;;
+    scale)    rm -f "$WORK"/scale_m*_buffer0.bin \
+                     "$WORK"/scale_m*_regs.txt ;;
+    scalemem) rm -f "$WORK"/mem_m*_buffer0.bin "$WORK"/mem_m*_regs.txt ;;
+    esac
+
     local log=$WORK/$tag.log
     if ! timeout "$TIMEOUT" python3 "$HERE/$cap" "$WORK" "$tag" \
             >"$log" 2>&1; then
