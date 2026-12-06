@@ -840,9 +840,8 @@ echo "[9b] EZIP → EPIC：解码结果喂进 2D 流水线"
 # CFG 里两个 alpha 位都不置，按普通图层的读法这会画成 0x62c3，所以这一格
 # 钉的就是"co-engine 的像素带自己的 alpha"。
 #
-# 图层的 (0,0) 是源图原点，帧落在 TL_POS + 窗口原点，所以窗口在 (28,10)
-# 就要求画布覆盖到那里。画布 32x11、VL 铺满，采样点 (28,10) 的字偏移是
-# (10*32+28)*2 = 696。
+# 图层的 TL 是裁剪后源区的左上角，也就是窗口原点 (28,10)；帧从这里开始铺。
+# 画布 32x11、VL 铺满，采样点 (28,10) 的字偏移是 (10*32+28)*2 = 696。
 if [ ! -x "$TOOL" ] || [ ! -r "$ASSET_SRC" ]; then
     echo "  [SKIP] 缺 $TOOL 或 SDK 资产，设 SIFLI_SDK 指向 SDK 根目录可打开"
 else
@@ -862,7 +861,7 @@ else
             'writel 0x50007014 0x000a001f' \
             'writel 0x50007018 0x01000000' \
             'writel 0x5000701c 0x40000002' \
-            'writel 0x50007020 0x00000000' \
+            'writel 0x50007020 0x000a001c' \
             'writel 0x50007024 0x000a001f' \
             'writel 0x500070d0 0x00000001' \
             'writel 0x50007000 0x00000001' \
@@ -915,14 +914,15 @@ echo "[9d] EZIP → EPIC：co-engine 图层带缩放"
 # sy-start_row)"，落在帧外的不画。
 #
 # 窗口还是源图第 10 行 x=28..31 那 4 个像素，H=0x8000 表示一个源像素铺两个
-# 输出像素。图层 TL=(0,0)、BR=(63,10)，输出 x 反算回源 x>>1：
-#   x=56,57 -> 源 28 -> 帧[0] alpha=255 -> 0xffc9
-#   x=58,59 -> 源 29 -> 帧[1] alpha=255 -> 0xb4e6
-#   x=60,61 -> 源 30 -> 帧[2] alpha=248 -> 混到黑底 0x0820
-#   x=62,63 -> 源 31 -> 帧[3] alpha=243 -> 混到黑底 0x5aa2
-# x<56 反算出的源坐标小于 start_col=28，在帧外，不画（底由 bypass 保住，
-# 是全 0 内存）。y 不缩放（0x10000），start_row=10 所以画在第 10 行。
-# 画布 64x11，读点 (10*64+56)*2 = 1392 = 0x570。
+# 输出像素。图层的 TL 是裁剪后源区左上角，所以放在 (56,10)，SCALE_INIT 把
+# 源坐标偏回 28/10；反算 src = 28 + (x-56)/2：
+#   x=56 -> 源 28 -> 帧[0] alpha=255 -> 0xffc9
+#   x=58 -> 源 29 -> 帧[1] alpha=255 -> 0xb4e6
+#   x=60 -> 源 30 -> 帧[2] alpha=248 -> 混到黑底 0x0820
+#   x=62 -> 源 31 -> 帧[3] alpha=243 -> 混到黑底 0x5aa2
+# 奇数 x 落在半像素上，双线性混相邻两格；这里只取整像素点，避免把插值
+# 期望写死在这条链路上（内存图层的插值在 [8c] 里钉）。画布 64x11，读点
+# (10*64+56)*2 = 1392 = 0x570。
 if [ ! -x "$TOOL" ] || [ ! -r "$ASSET_SRC" ]; then
     echo "  [SKIP] 缺 $TOOL 或 SDK 资产，设 SIFLI_SDK 指向 SDK 根目录可打开"
 else
@@ -942,26 +942,26 @@ else
             'writel 0x50007014 0x000a003f' \
             'writel 0x50007018 0x01000000' \
             'writel 0x5000701c 0x40000002' \
-            'writel 0x50007020 0x00000000' \
+            'writel 0x50007020 0x000a0038' \
             'writel 0x50007024 0x000a003f' \
             'writel 0x5000703c 0x00008000' \
             'writel 0x50007040 0x00010000' \
-            'writel 0x50007114 0x00000000' \
-            'writel 0x50007118 0x00000000' \
+            'writel 0x50007114 0x001c0000' \
+            'writel 0x50007118 0x000a0000' \
             'writel 0x500070d0 0x00000001' \
             'writel 0x50007000 0x00000001' \
-            'readl 0x20005570' \
-            'readl 0x20005574' \
-            'readl 0x20005578' \
-            'readl 0x2000557c' \
+            'readw 0x20005570' \
+            'readw 0x20005574' \
+            'readw 0x20005578' \
+            'readw 0x2000557c' \
         | qtest_run "$QTEST_TOOL_TIMEOUT" "sf32lb52x,ezip-tool=$TOOL" \
               -display none -serial none -accel qtest)
     vals=$(echo "$out9d" | grep '^OK 0x' | tail -4)
     i=0
-    check 0xffc9ffc9 "源 28 铺成 x=56,57"
-    check 0xb4e6b4e6 "源 29 铺成 x=58,59"
-    check 0x08200820 "源 30（alpha 248）铺成 x=60,61"
-    check 0x5aa25aa2 "源 31（alpha 243）铺成 x=62,63"
+    check 0xffc9 "源 28 落在 x=56"
+    check 0xb4e6 "源 29 落在 x=58"
+    check 0x0820 "源 30（alpha 248）落在 x=60"
+    check 0x5aa2 "源 31（alpha 243）落在 x=62"
 fi
 
 echo

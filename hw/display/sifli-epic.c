@@ -440,12 +440,11 @@ static void epic_composite(uint8_t *dst, unsigned o_format, unsigned format,
  * Draw a layer whose pixels come from the EZIP co-engine instead of memory.
  *
  * The decoded frame is the window EZIP was asked for, in source-image
- * coordinates: frame pixel (0, 0) is source pixel (start_col, start_row), and
- * the layer's TL_POS is where source pixel (0, 0) sits on the canvas. The HAL
- * refuses rotating such a layer (bf0_hal_epic.c:6200) but allows scaling one,
- * so this is only the untransformed case; epic_draw_coeng_ezip_scaled() picks
- * up a scaled one. Here the frame lands at TL_POS plus the window's own
- * origin.
+ * coordinates: frame pixel (0, 0) is source pixel (start_col, start_row).
+ * The layer registers describe the clipped source, so the window begins at
+ * the layer/canvas intersection. The HAL refuses rotating such a layer
+ * (bf0_hal_epic.c:6200) but allows scaling one, so this is only the
+ * untransformed case; epic_draw_coeng_ezip_scaled() handles scaling.
  *
  * The decoded pixels are ARGB8888. The HAL passes EPIC_LAYER_OPAQUE for the
  * blend and leaves both alpha bits clear (bf0_hal_epic.c:3098), so the CFG's
@@ -479,9 +478,9 @@ static void epic_draw_coeng_ezip(SifliEpicState *s, const EpicLayer *l,
         return;
     }
 
-    /* Where the window sits on the canvas: layer TL plus the window origin. */
-    fx0 = lx0 + frame.start_col;
-    fy0 = ly0 + frame.start_row;
+    /* The decoded window starts at the layer/canvas intersection. */
+    fx0 = MAX(lx0, cx0);
+    fy0 = MAX(ly0, cy0);
     x0 = MAX(fx0, MAX(lx0, cx0));
     y0 = MAX(fy0, MAX(ly0, cy0));
     x1 = MIN(fx0 + frame.width - 1, MIN(lx1, cx0 + cw - 1));
@@ -728,14 +727,13 @@ static void epic_vl_transform_apply(const EpicVlTransform *t,
  * bounding box are programmed exactly as they are for a memory layer, and only
  * the pixel source differs. The frame is the window EZIP was asked to decode,
  * which EPIC_CalcDecImgArea derived from the same source-side clip area that
- * produced EXTENTS (bf0_hal_epic.c:3696-3790). A canvas pixel that maps to the
- * source coordinate (sx, sy) is therefore frame pixel
- *
- *     (sx - start_col, sy - start_row)
- *
- * and anything that lands outside the window is left undrawn -- the frame is
- * the clipped region, so it bounds the read on its own. Sampling and blending
- * match the untransformed co-engine path, alpha included.
+ * produced EXTENTS (bf0_hal_epic.c:3696-3790). The layer registers describe the
+ * clipped source, so the window's origin on the canvas is the transform of the
+ * layer/canvas intersection, not start_col/start_row. A canvas pixel that maps
+ * to (sx, sy) samples frame pixel (sx - origin_x, sy - origin_y), and anything
+ * outside the frame is left undrawn -- the frame is the clipped region, so it
+ * bounds the read on its own. Sampling and blending match the untransformed
+ * co-engine path.
  */
 static void epic_draw_coeng_ezip_scaled(SifliEpicState *s, const EpicLayer *l,
                                         const EpicVlTransform *t,
@@ -747,6 +745,7 @@ static void epic_draw_coeng_ezip_scaled(SifliEpicState *s, const EpicLayer *l,
     SifliEzipFrame frame;
     EpicLayerCfg lc;
     unsigned x, y;
+    int32_t origin_x, origin_y;
 
     s->variant->decode(s->reg[l->cfg_off / 4], s->reg[l->misc_off / 4],
                        &lc);
@@ -760,29 +759,65 @@ static void epic_draw_coeng_ezip_scaled(SifliEpicState *s, const EpicLayer *l,
         return;
     }
 
+    /* The HAL adds the clipped source origin to the EZIP window. */
+    epic_vl_transform_apply(t, MAX(t->lx0, cx0), MAX(t->ly0, cy0),
+                            &origin_x, &origin_y);
+
     for (y = MAX(t->ly0, cy0); y <= MIN(ly1, cy0 + ch - 1); y++) {
         for (x = MAX(t->lx0, cx0); x <= MIN(lx1, cx0 + cw - 1); x++) {
-            const uint8_t *raw;
             uint8_t *dst;
             EpicPixel px;
             int32_t sx, sy;
+            int64_t fixed_x, fixed_y;
             unsigned fx, fy, a;
 
-            epic_vl_transform_apply(t, x, y, &sx, &sy);
-            if (sx < (int32_t)frame.start_col ||
-                sy < (int32_t)frame.start_row) {
+            epic_vl_transform_fixed(t, x, y, &fixed_x, &fixed_y);
+            sx = fixed_x >> 16;
+            sy = fixed_y >> 16;
+            if (sx < origin_x || sy < origin_y) {
                 continue;
             }
-            fx = sx - frame.start_col;
-            fy = sy - frame.start_row;
+            fx = sx - origin_x;
+            fy = sy - origin_y;
             if (fx >= frame.width || fy >= frame.height) {
                 continue;
             }
 
-            raw = frame.pixels + ((size_t)fy * frame.width + fx) * 4;
-            dst = canvas + ((y - cy0) * cw + (x - cx0)) * dst_bpp;
-            px = epic_decode_pixel(raw, EPIC_FMT_ARGB8888);
+            {
+                unsigned wx = (fixed_x & 0xffff) >> 8;
+                unsigned wy = (fixed_y & 0xffff) >> 8;
+                EpicPixel samples[2][2];
+                unsigned ix, iy, channel;
+
+                for (iy = 0; iy < 2; iy++) {
+                    for (ix = 0; ix < 2; ix++) {
+                        size_t pos =
+                            (size_t)MIN(fy + iy, frame.height - 1) *
+                            frame.width +
+                            MIN(fx + ix, frame.width - 1);
+
+                        samples[iy][ix] = epic_decode_pixel(frame.pixels +
+                                              pos * 4, EPIC_FMT_ARGB8888);
+                    }
+                }
+                for (channel = 0; channel < sizeof(px); channel++) {
+                    unsigned top = (((uint8_t *)&samples[0][0])[channel] *
+                                    (255 - wx) +
+                                    ((uint8_t *)&samples[0][1])[channel] * wx +
+                                    127) / 255;
+                    unsigned bottom =
+                        (((uint8_t *)&samples[1][0])[channel] *
+                         (255 - wx) +
+                         ((uint8_t *)&samples[1][1])[channel] * wx +
+                         127) / 255;
+
+                    ((uint8_t *)&px)[channel] =
+                        (top * (255 - wy) + bottom * wy + 127) / 255;
+                }
+            }
             a = epic_layer_alpha(s, l, &lc, &px);
+
+            dst = canvas + ((y - cy0) * cw + (x - cx0)) * dst_bpp;
             epic_composite(dst, o_format, EPIC_FMT_ARGB8888, px, a);
         }
     }

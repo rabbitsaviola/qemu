@@ -590,12 +590,13 @@ vCPU 停住几十毫秒。只有私有格式走这条路。工具路径没给或
 **窗口（`START_POINT`/`END_POINT`）在 EPIC 输出模式下确实会写进寄存器**
 （`bf0_hal_ezip.c:288-324`），列在 bit31:16、行在 bit15:0。硬件只解这一块矩形
 ——图层被画布裁掉时用不着整幅图。模型这边宿主工具总会吐整幅，所以按窗口裁。
-窗口原点是源图的 `(start_col, start_row)`，而图层的 `TL_POS` 是源图 `(0,0)`
-落画布的位置，于是**未缩放**时帧落在 `TL_POS + 窗口原点`。带缩放时帧不走这个
-落点，而是和普通图层一样过 VL 的变换单元（§7.7）：输出像素先反算成源坐标
-`s`，再取帧内 `(s - 窗口原点)` 那个像素，落在窗口外的就不画。HAL 允许缩放
-EZIP 图层、只拒绝旋转它（`bf0_hal_epic.c:6196-6204`），缩放时 `SCALE_RATIO`、
-`SCALE_INIT`、`EXTENTS`、TL/BR 照常下发。
+窗口原点是源图的 `(start_col, start_row)`，也是图层 `TL_POS` 所对应的源坐标：
+HAL 的 TL 是**裁剪后**源区的左上角，不是原图 `(0,0)`。于是**未缩放**时帧从
+`MAX(TL, 画布TL)` 开始铺；带缩放时帧和普通图层一样过 VL 的变换单元（§7.7）：
+窗口起点取 `变换(MAX(TL, 画布TL))`，输出像素先反算成源坐标 `s`，再取帧内
+`(s - 起点)` 那个像素，落在窗口外的就不画。HAL 允许缩放 EZIP 图层、只拒绝
+旋转它（`bf0_hal_epic.c:6196-6204`），缩放时 `SCALE_RATIO`、`SCALE_INIT`、
+`EXTENTS`、TL/BR 照常下发。
 
 **像素按 ARGB8888 喂给 EPIC。** HAL 把 EZIP 图层的格式一律折成
 `EPIC_L0_CFG_FMT_ARGB8888`（`bf0_hal_epic.c:722`），而工具产出的是
@@ -774,9 +775,10 @@ alpha=255 时与它等价。
 
 **co-engine 图层走同一套反算。** `COENG_CFG` 把某层的输入换成 EZIP 解码帧时
 （§6.5/§7.6），若该层带缩放，反算不变，只是把"在 `SRC` 里按 `(sx, sy)` 取样"
-换成"取帧内 `(sx - start_col, sy - start_row)`"。帧本身就是 HAL 按同一份
-`clip_area` 裁出来的窗口（`EPIC_CalcDecImgArea()`，`bf0_hal_epic.c:3696-3790`），
-所以帧边界就是读取的边界，落在帧外的输出像素不画。旋转对 co-engine 图层不可达
+换成"取帧内 `(sx - origin_x, sy - origin_y)`"，其中 origin 是
+`变换(MAX(TL, 画布TL))`——帧本身就是 HAL 按同一份 `clip_area` 裁出来的窗口
+（`EPIC_CalcDecImgArea()`，`bf0_hal_epic.c:3696-3790`），所以帧边界就是读取的
+边界，落在帧外的输出像素不画。旋转对 co-engine 图层不可达
 （HAL 入口就拒，`bf0_hal_epic.c:6200`）：真遇到带角度的寄存器组，模型记一笔并
 按未变换画，不猜。
 
