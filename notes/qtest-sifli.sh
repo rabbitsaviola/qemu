@@ -819,11 +819,13 @@ check 0x0010f800 "变换路径的右像素被遮罩清成背景"
 
 echo
 echo "[8f] EPIC：缩放器的实机采样值"
-# [8c]/[8d] 的期望是手推的；这里四条是拿真机截图抓下来的数（PR #1 的
-# notes/qtest-epic-pixels.py 原样搬过来），用来钉双线性的舍入和旋转取样，
-# 不依赖模型自己的推导。画布 2x1 或 1x1，VL 源在 0x20004000。
+# [8c]/[8d] 的期望是手推的；这里几条是拿真机截图抓下来的数（PR #1 的
+# notes/qtest-epic-pixels.py 里的用例，那个脚本没带进本仓库），用来钉
+# 双线性的舍入和旋转取样，不依赖模型自己的推导。画布 2x1 或 1x1，VL 源
+# 在 0x20004000。
 #   半像素：源红/黑两格，H=0.5，输出 0xf800/0x0078；
 #   双轴：2x2 源 + 0.5/0.795 的起始相位，取到 0x7584；
+#   8 位：起始相位只到 0x0fff，非旋转取 8 位权重得 0x6108（12 位给 0x8210）；
 #   12 位：DEG_FORCE + 恒等旋转（cos=4096），取到 0xd9b5；
 #   足迹：把起始相位推到 1.0，2x2 足迹出框，不画，保留 0xffff。
 out=$(run \
@@ -854,6 +856,11 @@ out=$(run \
     'writel 0x50007118 0x0000cb7f' \
     'writel 0x50007000 1' \
     'read 0x20008000 2' \
+    'write 0x20004000 8 0x00000000ffffffff' \
+    'writel 0x50007114 0' \
+    'writel 0x50007118 0x00000fff' \
+    'writel 0x50007000 1' \
+    'read 0x20008000 2' \
     'write 0x20004000 8 0x1ce777a51374f26b' \
     'writel 0x50007114 0x00002340' \
     'writel 0x50007118 0x00005ba0' \
@@ -868,6 +875,7 @@ vals=$(echo "$out" | grep '^OK 0x')
 i=0
 check 0x00f80078 "实机：半像素双线性"
 check 0x7584     "实机：双轴 8 位权重舍入"
+check 0x6108     "实机：非旋转取 8 位权重（12 位会给 0x8210）"
 check 0xd9b5     "实机：旋转 12 位权重舍入"
 check 0xffff     "实机：足迹出框不画"
 
@@ -1852,7 +1860,33 @@ out=$(run \
     'writel 0x500070c8 0x00010001' \
     'writel 0x500070c0 0x10008004' \
     'writel 0x50007000 1' \
-    'read 0x20008000 8')
+    'read 0x20008000 8' \
+    'write 0x20008000 4 0xffffffff' \
+    'write 0x20004000 4 0x00f800f8' \
+    'write 0x20006000 2 0xffff' \
+    'writel 0x50007010 0' \
+    'writel 0x50007014 1' \
+    'writel 0x50007054 0' \
+    'writel 0x50007058 1' \
+    'writel 0x50007050 0x40040000' \
+    'writel 0x500070c4 0' \
+    'writel 0x500070c8 0' \
+    'writel 0x500070c0 0x10008004' \
+    'writel 0x50007000 1' \
+    'read 0x20008000 4' \
+    'write 0x20008000 4 0xffffffff' \
+    'write 0x20006000 1 0xff' \
+    'write 0x20005fff 1 0xff' \
+    'writel 0x50007010 0' \
+    'writel 0x50007014 0x00010000' \
+    'writel 0x50007054 0' \
+    'writel 0x50007058 0x00010000' \
+    'writel 0x50007050 0x40020000' \
+    'writel 0x500070c4 0x00010000' \
+    'writel 0x500070c8 0x00010000' \
+    'writel 0x500070c0 0x10004004' \
+    'writel 0x50007000 1' \
+    'read 0x20008000 4')
 vals=$(echo "$out" | grep '^OK 0x')
 i=0
 check 0xffff00f8 "A8 遮罩：0x00 的像素透出背景"
@@ -1863,6 +1897,8 @@ check 0x00f800f8 "ACTIVE 清掉：遮罩不生效"
 check 0xffffffff "遮罩矩形从 TL 起算：TL=(1,0) 只覆盖右像素"
 check 0xfffff7fd "默认相乘：alpha 0x80 × 遮罩 0x80"
 check 0xffffffffffff00f8 "遮罩按步进逐行取：只有 (1,1) 可见"
+check 0x00f8ffff "遮罩 BR 之外不画（x 上界）"
+check 0xffff00f8 "遮罩 y 原点生效（y=0 那行被挡）"
 
 echo
 if [ "$FAILED" -eq 0 ]; then
