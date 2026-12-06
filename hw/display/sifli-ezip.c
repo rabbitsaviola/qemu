@@ -527,7 +527,13 @@ static bool ezip_decode_proprietary(SifliEzipState *s, const uint8_t *in,
     for (i = 0; i < count; i++) {
         unsigned a = in[16 + i * 4 + 3];
 
-        memset(masked + 16 + i * 4, a, 3);
+        /*
+         * Green only, so a decode that reads another channel cannot pass
+         * by accident; the alpha is read back from the green sample below.
+         */
+        masked[16 + i * 4] = 0;
+        masked[16 + i * 4 + 1] = a;
+        masked[16 + i * 4 + 2] = 0;
         masked[16 + i * 4 + 3] = 255;
     }
     ok = ezip_decode_proprietary_pixels(s, masked, in_len, &alpha,
