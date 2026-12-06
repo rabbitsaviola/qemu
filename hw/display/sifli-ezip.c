@@ -16,7 +16,10 @@
  *     external/ffmpeg/libavcodec/ezipdec.c only copies the packet, and
  *     ezipenc.c shells out to the closed-source eZIP.exe. This model does
  *     the same thing the SDK's own encoder does: it runs the vendor's
- *     tools/png2ezip binary, which is the only implementation there is.
+ *     tools/png2ezip binary, which is the only implementation there is. A
+ *     palette stream's alpha is only in its palette table, which the tool's
+ *     RGB565 output rounds off, so ezip_decode_proprietary() decodes it a
+ *     second time to recover the coverage.
  *
  * Thin semantics, as with the other models here:
  *
@@ -309,16 +312,22 @@ static bool ezip_decode_lz4(const uint8_t *in, size_t in_len, EzipBuffer *out)
  *
  *   -convert <in> -spt 1 -dpt 1 -binfile 1 -dec_off_no_header 0 -outdir <out>
  *
+ * dpt 1 asks for RGB565 pixels, which is what the AHB path writes to memory;
+ * the EPIC co-engine wants RGBA, and RGB888 is the only lossless source for
+ * the palette recovery in ezip_decode_proprietary().
+ *
  * Input goes in one directory and output in another because the tool names
  * its output after its input's basename: sharing a directory would have it
  * overwrite the file it was reading. Trailing bytes past the end of the
  * bitstream are harmless -- the bitstream says how long it is, and feeding
  * it 4K of erased flash still produced identical pixels.
  */
-static bool ezip_decode_proprietary(SifliEzipState *s, const uint8_t *in,
-                                    size_t in_len, EzipBuffer *out,
-                                    unsigned *db_width, unsigned *db_height,
-                                    unsigned *db_format)
+static bool ezip_decode_proprietary_pixels(SifliEzipState *s, const uint8_t *in,
+                                           size_t in_len, EzipBuffer *out,
+                                           unsigned *db_width,
+                                           unsigned *db_height,
+                                           unsigned *db_format,
+                                           bool rgb888)
 {
     g_autofree char *tmpdir = NULL;
     g_autofree char *in_dir = NULL;
@@ -386,7 +395,7 @@ static bool ezip_decode_proprietary(SifliEzipState *s, const uint8_t *in,
     argv[argc++] = "-spt";
     argv[argc++] = "1";
     argv[argc++] = "-dpt";
-    argv[argc++] = "1";
+    argv[argc++] = rgb888 ? "0" : "1";
     argv[argc++] = "-binfile";
     argv[argc++] = "1";
     argv[argc++] = "-dec_off_no_header";
@@ -462,6 +471,85 @@ out:
         g_rmdir(tmpdir);
     }
     return ok;
+}
+
+/*
+ * Palette streams (type 0x13, PXL_RGB565) carry a table of B,G,R,A entries
+ * after the header, and the bitstream is a list of indices into it. The
+ * vendor decoder expands the indices, but its RGB565 output rounds the
+ * palette colours and drops their alpha. For the co-engine, decode the
+ * stream as RGB888 instead and recover the coverage from a second decode
+ * whose palette entries are all grey at the entry's alpha, so its green
+ * channel is the original alpha byte.
+ *
+ * The AHB path writes the hardware's own RGB565 pixels to memory, so it
+ * stays on the single 565 decode.
+ */
+#define EZIP_STREAM_TYPE_PALETTE 0x13
+
+static bool ezip_decode_proprietary(SifliEzipState *s, const uint8_t *in,
+                                    size_t in_len, EzipBuffer *out,
+                                    unsigned *width, unsigned *height,
+                                    unsigned *format, bool rgba)
+{
+    EzipBuffer alpha = { 0 };
+    g_autofree uint8_t *masked = NULL;
+    g_autofree uint8_t *rgba_pixels = NULL;
+    unsigned count, i, aw, ah, af;
+    size_t pixels;
+    bool ok;
+    bool palette = rgba && in_len >= 16 && in[4] == EZIP_STREAM_TYPE_PALETTE;
+
+    if (!ezip_decode_proprietary_pixels(s, in, in_len, out,
+                                        width, height, format, palette)) {
+        return false;
+    }
+    if (!palette) {
+        return true;
+    }
+
+    count = lduw_be_p(in + 12);
+    if (!count || count > 256 || 16 + (size_t)count * 4 > in_len) {
+        goto fail;
+    }
+    masked = g_malloc(in_len);
+    memcpy(masked, in, in_len);
+    for (i = 0; i < count; i++) {
+        unsigned a = in[16 + i * 4 + 3];
+
+        memset(masked + 16 + i * 4, a, 3);
+        masked[16 + i * 4 + 3] = 255;
+    }
+    ok = ezip_decode_proprietary_pixels(s, masked, in_len, &alpha,
+                                        &aw, &ah, &af, true);
+    pixels = (size_t)*width * *height;
+    if (!ok || aw != *width || ah != *height ||
+        alpha.len != pixels * 3 || out->len != pixels * 3) {
+        g_free(alpha.data);
+        goto fail;
+    }
+
+    rgba_pixels = g_malloc(pixels * 4);
+    for (i = 0; i < pixels; i++) {
+        /* The tool writes R,G,B; the co-engine frame is B,G,R,A. */
+        rgba_pixels[i * 4] = out->data[i * 3 + 2];
+        rgba_pixels[i * 4 + 1] = out->data[i * 3 + 1];
+        rgba_pixels[i * 4 + 2] = out->data[i * 3];
+        rgba_pixels[i * 4 + 3] = alpha.data[i * 3 + 1];
+    }
+    g_free(alpha.data);
+    out->len = 0;
+    *format = EZIP_PIXEL_FMT_TRUE_COLOR_ALPHA;
+    if (!ezip_buffer_append(out, rgba_pixels, pixels * 4)) {
+        goto fail;
+    }
+    return true;
+
+fail:
+    g_free(out->data);
+    out->data = NULL;
+    out->len = 0;
+    return false;
 }
 
 /* ------------------------------------------------------------------ */
@@ -732,8 +820,8 @@ static void ezip_run(SifliEzipState *s)
 
     switch (mode) {
     case EZIP_PARA_MOD_EZIP:
-        ok = ezip_decode_proprietary(s, in, in_len, &out,
-                                     &db_width, &db_height, &db_format);
+        ok = ezip_decode_proprietary(s, in, in_len, &out, &db_width,
+                                     &db_height, &db_format, out_epic);
         break;
     case EZIP_PARA_MOD_GZIP:
         ok = ezip_decode_gzip(in, in_len, &out, &used);
@@ -958,8 +1046,9 @@ static const Property sifli_ezip_properties[] = {
      * "ezip-tool" property and SIFLI_EZIP_TOOL are the ways in.
      */
     DEFINE_PROP_STRING("tool", SifliEzipState, tool),
+    /* A full-screen dial exceeds 64 KiB of compressed bitstream. */
     DEFINE_PROP_UINT32("window-bytes", SifliEzipState, window_bytes,
-                       64 * 1024),
+                       1024 * 1024),
 };
 
 static void sifli_ezip_class_init(ObjectClass *klass, const void *data)

@@ -1025,6 +1025,58 @@ else
 fi
 
 echo
+echo "[9e] EZIP 调色板流：co-engine 恢复调色板 alpha"
+# 调色板流（类型 0x13）的颜色和 alpha 都在表里，索引流本身不带 alpha。厂商
+# 工具的 RGB565 输出会把两者都舍掉，所以模型给 co-engine 走 RGB888，并把
+# 调色板换成"灰度=alpha"再解一次取绿通道。用 SDK 手表资产 img_calendar
+# （88x88，17 项 B,G,R,A 调色板）：窗口取第 3 行、x=10..13，四项的 alpha
+# 依次是 0/51/119/119，颜色都是 (255,254,254)。黑底上 co-engine 按像素
+# alpha 混出 0x0000/0x3186/0x73ae/0x73ae；若不恢复 alpha，这一行会整块
+# 变成不透明白色。
+WATCH_IMG=$SDK/example/multimedia/lvgl/watch_v9/project/build_sf32lb52-lcd_n16r8_hcpu/src/resource/images/common/ezip/img_calendar.tmp.c
+if [ ! -x "$TOOL" ] || [ ! -r "$WATCH_IMG" ]; then
+    echo "  [SKIP] 缺 $TOOL 或手表调色板资产，设 SIFLI_SDK 指向 SDK 根目录可打开"
+else
+    pal_hex=$(strip_array "$WATCH_IMG")
+    pal_len=$(( ${#pal_hex} / 2 ))
+    if [ "$pal_len" -ne 686 ]; then
+        printf '  [FAIL] %-40s = %s\n' "调色板资产长度" "$pal_len"
+        FAILED=$((FAILED + 1))
+    else
+        out9d=$(printf '%s\n' \
+                "write 0x20004000 $pal_len 0x$pal_hex" \
+                'writel 0x50006004 0x20004000' \
+                'writel 0x5000600c 0x00000000' \
+                'writel 0x50006014 0x000a0003' \
+                'writel 0x50006018 0x000d0003' \
+                'writel 0x50006000 0x00000001' \
+                'writel 0x500070f8 0x00000000' \
+                'writel 0x500070fc 0x20005000' \
+                'writel 0x50007100 0x00000000' \
+                'writel 0x50007010 0x0003000a' \
+                'writel 0x50007014 0x0003000d' \
+                'writel 0x50007018 0x00000000' \
+                'writel 0x5000701c 0x40000002' \
+                'writel 0x50007020 0x0003000a' \
+                'writel 0x50007024 0x0003000d' \
+                'writel 0x500070d0 0x00000001' \
+                'writel 0x50007000 0x00000001' \
+                'read 0x20005000 8' \
+            | qtest_run "$QTEST_TOOL_TIMEOUT" "sf32lb52x,ezip-tool=$TOOL" \
+                  -display none -serial none -accel qtest)
+        got=$(echo "$out9d" | grep '^OK 0x' | tail -1 \
+              | sed 's/^OK //')
+        if [ "$((${got:-0}))" -eq "$((0x00008631ae73ae73))" ]; then
+            printf '  [PASS] %-40s = %s\n' "调色板 alpha 恢复后逐像素合成" "$got"
+        else
+            printf '  [FAIL] %-40s 期望 0x00008631ae73ae73，实际 %s\n' \
+                "调色板 alpha 恢复" "${got:-<无>}"
+            FAILED=$((FAILED + 1))
+        fi
+    fi
+fi
+
+echo
 echo "[10] LCDC：命令路径（控制器问面板「你是谁」）"
 # 这一串完全照抄 co5300.c 的 LCD_ReadID()：
 #   LCD_ReadMode(true)        SPI_IF_CONF 分频

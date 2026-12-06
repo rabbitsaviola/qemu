@@ -560,8 +560,18 @@ ezip -convert in/image.ezip -spt 1 -dpt 1 -binfile 1 \
 `.bin`（产出叫 `image.bin` 而不是 `image.ezip`）；产出文件前面还有 4 字节容器
 头（宽高大端 u16），要跳过再写进 `DST_ADDR`，顺便用它填 `DB_DATA1`。
 
+**调色板流的 alpha 要解两次。** 类型 0x13（PXL_RGB565）的流是调色板索引，
+颜色和 alpha 都在表里（B,G,R,A 四项一组，索引流本身不带 alpha）。工具的
+RGB565 输出会把 alpha 丢掉、把颜色舍入，所以喂 co-engine 时（§6.5）改用
+`-dpt 0` 拿 RGB888，再把表里每一项的颜色换成它的 alpha 字节（alpha 写 255）、
+再解一次，取灰度输出的绿通道当覆盖度。AHB 落内存那条路目的地本来就是 565，
+保持单次 `-dpt 1`。SDK 手表资产 `watch_v9/.../img_calendar.tmp.c` 是现成的
+0x13 样本，qtest [9e] 用它钉这条路径。
+
+`window-bytes`（未知长度时的读取上限）默认 1 MiB：整屏表盘的压缩流超过 64 KiB。
+
 **这次调用是在 MMIO 写处理里同步阻塞的**——开发用模型可以接受，但它会让
-vCPU 停住几十毫秒。只有私有格式走这条路。工具路径没给
+vCPU 停住几十毫秒；调色板流要跑两次。只有私有格式走这条路。工具路径没给
 或者找不到，就记一笔 `LOG_GUEST_ERROR` 照常完成，不挂死。
 
 ### 6.4 不做的事
