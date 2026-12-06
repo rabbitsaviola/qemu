@@ -325,6 +325,13 @@ machine 侧是**独立的第二个 Clock**（`systickclk`），接到 systick �
 （`da8df8ee59`），rebase 或摘出去合上游时最容易静默丢掉——丢了 [13] 会挂，
 以前没有任何测试会报警。
 
+56x 的 tick 没有固定源：`drv_common.c` 只给 52x/57x 定义
+`SYSTICK_HIGH_PRICISION_FIXED_CLK_SUPPORT`，56x 走 `BSP_PM_FREQ_SCALING`
+（LXT/2 = 16 kHz，`LOAD=16`）或 HCLK 两路。两路都由 `verify-sifli.sh` 第 13
+项用真固件钉住（hello_world；3 秒的 `rt_tick` 差约 3000，tick 源接错时
+差值是 0 或几十万）。带 PM 的完整固件会进 standby，模型还没实现
+sleep/wake（PC 停在 `sifli_standby_handler`），所以那一版不在这项里。
+
 ### 3.3 GTIMR：`HAL_GetTick()` 的自由计数器
 
 `HAL_GetTick()`（`drv_common.c:322`）读 `HPSYS_AON.GTIMR`（`0x500c0034`），一个
@@ -467,6 +474,10 @@ CIRC 绕回时，硬件**把 CM0AR 也恢复到通道使能时的值**，不只�
   真正干活的是 IDLE。
 - **MEM2MEM 会在置 EN 时直接跑完**：这类通道没有外设来举请求线。`drv_lcd_fb.c`
   用了它。CIRC+MEM2MEM 会无限重写同一块缓冲，所以同样受搬运预算限制。
+- **CNDTR 为 0 时使能不搬**：56x 的 PTC 代码装载器就是这样启用的——它先把
+  表地址写进 HAL 分到的 DMA1 通道的 CM0AR，再使能一个计数为 0 的通道，真正的
+  长度由 PTC 程序稍后写进 CNDTR。模型若在使能时无条件搬一次，会把 CM0AR 提前
+  推进 4 字节，PTC 表地址就错了一格。`qtest-sifli.sh` 的 [6b] 钉的就是这条。
 
 ---
 
@@ -759,16 +770,27 @@ HAL 还把 `|sin|`/`|cos|` 强行放进 `VL_MISC_CFG` 的 `SIN_FORCE_VALUE`/
 `PSRAM_SIZE = BSP_QSPI1_MEM_SIZE`），所以容量是**板子属性**，做成 machine 属性
 `psram-size`，默认 16 MB——`sf32lb52-lcd_a128r16` 的板子配置就是这个数。
 
+**MPI1 本身可能是 flash，也可能是 PSRAM。** 板子的 `BSP_MPI1_MODE`（NOR /
+NAND / PSRAM / OPSRAM / HPSRAM / LEGACY / HYPERBUS）决定 0x1000_0000 这块
+CBUS 窗口后面接的是什么。两块 52x 验收板（a128r16 的 MPI1 是 HYPERBUS
+PSRAM，n16r8 是 OPSRAM）都是 PSRAM，而且 ptab 的代码分区写着
+`exec: {region: psram1}`：启动时把代码从 NAND/NOR 拷到 PSRAM，在 **CBUS
+0x1000_0000** 执行；链接脚本的 PSRAM 数据在 **SBUS 0x6040_0000**。所以
+machine 默认把 MPI1 当 RAM（`mpi1-psram`，默认 on），0x1000_0000 和
+0x6000_0000 是同一块 PSRAM；NOR-XIP 的板子用 `mpi1-psram=off` 换成只读
+flash。
+
 模型侧只有 `memory_region_init_ram()`。把它拉起来是 MPI 的事（读延迟、写延迟、
 QSPI 模式），HAL 问的那些寄存器 RCC/MPI 那几张表已经在答了；固件认为它起来了
 之后，对这块内存做的事就是普通的 load/store。
 
-**`hello_world` 用不到它**：它的 `.RW_PSRAM_NON_RET` 段长度是 0，所以第 9 项检查
-从来没碰过 PSRAM。`example/rt_driver` 和 `example/hal/epic` 才是真往里放东西的
+**`hello_world` 的数据区用不到它**：它的 `.RW_PSRAM_NON_RET` 段长度是 0，所以
+第 9 项检查没往 PSRAM 数据区放东西；但代码本身就在 MPI1 PSRAM 里执行（ptab 的
+`exec: {region: psram1}`），这也是 machine 默认 `mpi1-psram=on` 的原因。`example/rt_driver` 和 `example/hal/epic` 才是真往里放东西的
 （EPIC 的 0x868a0 字节三个 buffer；rt_driver 的 351000 字节显存 = 390×450×2，
 RGB565），加 PSRAM 就是为了让它们能跑。
 
-### 8.2 图层 `SRC` 和 `AHB_MEM` 不是一回事
+### 8.2 SBUS 是同一块内存的第二个地址
 
 **同一个 buffer，交给 EPIC 的两个寄存器，地址形式不一样：**
 
@@ -777,48 +799,67 @@ RGB565），加 PSRAM 就是为了让它们能跑。
 | 图层 `VL_SRC`/`L0_SRC`/`MASK_SRC`/`Y_SRC`… | `HCPU_MPI_SBUS_ADDR(config->data)` | `bf0_hal_epic.c:1885,2070,3050,3357,3535,4015` |
 | `AHB_MEM`（输出） | 裸指针 `(uint32_t)output->data + offset` | `bf0_hal_epic.c:2255,2377` |
 
-原因是 MPI 要能分辨"这次访问是 CPU 发的还是外设发的"：外设读 flash 时 HAL 把
-地址 **+0x50000000**（`HPSYS_MPI_MEM_CBUS_2_SBUS_OFFSET`）再给它，落进 SBUS 窗口。
-`HCPU_MPI_SBUS_ADDR` 只对 `[0x10000000, 0x20000000)` 里的地址做这个加法，别的
-原样传出去——所以 PSRAM 指针（0x6040_0000 起）不会被加，`AHB_MEM` 更是根本不走
-这个宏。
+原因是 MPI 要能分辨"这次访问是 CPU 发的还是外设发的"：flash 在 MPI 的 CBUS
+窗口 0x1000_0000，外设读它时 HAL 把地址 **+0x50000000**
+（`HPSYS_MPI_MEM_CBUS_2_SBUS_OFFSET`）再给出去，落进 SBUS 窗口。
+`HCPU_MPI_SBUS_ADDR` 只对 MPI CBUS 窗口里的地址做这个加法，别的原样传出去——
+PSRAM 指针不加，`AHB_MEM` 更是根本不走这个宏。
 
-模型要把它倒回来，因为模型读 guest 用的是 CPU 视角的地址空间。
-`sifli_sbus_to_cpu_addr()`（`include/hw/misc/sifli-sbus.h`）就干这个。
+**两个地址指向同一块物理内存，CPU 两个都能用，外设只走 SBUS。** 所以模型不在
+设备里做反算，而是把别名直接映射进 machine 的地址空间
+（`memory_region_init_alias()`）：
+
+| MPI 存储 | CBUS 地址 | SBUS 地址 |
+|---|---|---|
+| 52x MPI1 PSRAM（默认） | 0x1000_0000 | `[0x6000_0000, 0x6100_0000)`，16 MB，同一块 RAM |
+| 52x MPI1 NOR（`mpi1-psram=off`） | 0x1000_0000 | `[0x6000_0000, 0x6040_0000)`，4 MB（别名覆盖的代码分区）；PSRAM 是另一块 |
+| 56x MPI1 PSRAM | 0x1000_0000 | 0x6000_0000，8 MB；CBUS 视图只有 MPI1 窗口的 4 MB |
+| 56x MPI3 flash | 0x1400_0000 | `[0x6400_0000, 0x6500_0000)`，16 MB |
+
+不管哪种，machine 都是同一段 `memory_region_init_alias()`：把一块存储同时挂到
+它的 CBUS 和 SBUS 地址上。`mpi1-psram` 只决定 0x1000_0000 背后是 RAM 还是
+ROM，不改变挂法。所以 CPU 从任一地址读到的字节相同，EZIP/EPIC/LCDC/DMA 这些
+读 guest 内存的模型直接拿寄存器里的地址去读，不需要各自维护翻译开关。
+`notes/qtest-sifli.sh` 的 [7e] 在 52x（PSRAM 和 NOR 两种配置）与 56x 上各钉
+一遍：两个地址读到同一份、写一边另一边立即可见、EZIP 用 SBUS 地址能解出流。
+
+56x machine 还拒绝会让 flash 和 PSRAM 互相遮住的 `flash-base`，开区间
+`(0x10000000 - flash-size, 0x10000000 + psram-size)`：下界是镜像尾部伸进
+PSRAM 的 CBUS 窗口，上界是 flash 的 SBUS 别名落进 PSRAM。默认 0x14000000
+在区间外。检查放在 machine init，`-M` 属性的应用顺序不影响结果。
 
 **还有第三条路：根本不经过地址。** 图层被 EZIP co-engine 接管时（§6.5/§7.6），
 像素来自 EZIP 设备里那份解码帧，`SRC` 只是压缩流地址、不参与取像素。这条路上
 既没有 SBUS 别名也没有 `AHB_MEM` 的事，两个设备之间是一条 QOM link。
 
-### 8.3 翻译窗口为什么只有 4 MB
+### 8.3 NOR 模式下别名为什么只到 0x6040_0000
 
-**这是 PSRAM 加进来之后才暴露的**：SBUS 窗口从 0x6000_0000 起，PSRAM 也在
-0x6000_0000，两者重叠。`HCPU_MPI_SBUS_ADDR` 加出来的地址和 PSRAM 自己的地址，
-**光看地址分不出来**——真硬件是按 MPI 实例分的，一个平坦地址空间里表达不了。
-
-好在 SDK 自己的布局把它们错开了：链接脚本的 `__PSRAM_BASE` 是 **0x6040_0000**，
-即 PSRAM 的数据区从 4 MB 处才开始。所以窗口取 `[0x6000_0000, 0x6040_0000)`：
-
+只有 NOR 模式需要这条限制：MPI1 窗口里的 flash 和 0x6000_0000 的 PSRAM 在
+平坦地址空间里重叠。验收板的 `__PSRAM_BASE` 是 **0x6040_0000**，PSRAM 数据区
+从 4 MB 处才开始，所以别名取 MPI1 窗口的前 4 MB：
 ```c
-#define SIFLI_SBUS_FLASH_SIZE   0x00400000u
+#define SIFLI_SBUS_FLASH_ALIAS_SIZE 0x00400000u
 ```
+并用更高的 subregion 优先级压住 PSRAM region 的前 4 MB；0x6040_0000 起照常
+读写。
 
-- EZIP 例程的资产在 flash 0x1007_71EC → 寄存器里是 0x6007_71EC → 减回
-  0x1007_71EC，**在窗口内**，对。
-- EPIC 例程的图层 buffer 在 PSRAM 0x6046_E200 → 寄存器里还是 0x6046_E200
-  → 窗口外，不动，对。
+PSRAM 模式没有这个问题：0x1000_0000 和 0x6000_0000 本来就是同一块 16 MB
+RAM，两个地址都挂满。56x 也没有：PSRAM 在 0x6000_0000（CBUS 视图
+0x1000_0000，只到 MPI1 窗口的 4 MB），flash 别名在 0x6400_0000，互不重叠。
 
-**超过 4 MB 的 flash 地址会被翻错**（`addr - 0x50000000` 落到 PSRAM 上），
-这棵树里没有固件这么干。真要做对得给外设单开一个 SBUS 的 `AddressSpace`，
-把两条通路在地址空间层面分开——现在不值得，但要知道这个洞在哪。
+一个副作用：NOR 模式下 52x machine 的 PSRAM region 仍从 0x6000_0000 建，
+mtree 里两边都看得见；实际访问 `[0x6000_0000, 0x6040_0000)` 按别名走 flash。
+验收固件的 PSRAM 数据都从 0x6040_0000 起，不受影响。超过 4 MB 的 flash 地址
+在 SBUS 空间里会和 PSRAM 数据重叠，一个平坦地址空间表达不了；这棵树里没有
+固件这么干。真要做全得给外设单开一个 SBUS 的 `AddressSpace`。
 
 ---
 
 ## 9. LCDC 与面板（显示）
 
-`hw/display/sifli-lcdc.c`（控制器，machine 建，`0x50008000` / IRQ 63）+
-`hw/display/sifli-lcd-panel.c`（面板，`-device`）。画面直接进 QEMU 的显示控制台，
-`-display sdl` 就是屏幕。
+`hw/display/sifli-lcdc.c`（控制器，machine 建；52x `0x50008000` / IRQ 63，
+56x `0x40008000` / IRQ 63）+ `hw/display/sifli-lcd-panel.c`（面板，`-device`）。
+画面直接进 QEMU 的显示控制台，`-display sdl` 就是屏幕。
 
 ### 9.1 两条互不相干的路径
 
@@ -865,12 +906,15 @@ RGB888 在内存里是 **B,G,R**（小端），别按 R 开头解。
 （`ramfb.c` 的路子）+ `dpy_gfx_update_full()`，**不需要定时器**——UI 自己以
 30–60 Hz 轮询 `gfx_update`。
 
-**SBUS 别名要翻回来**：`LAYER0_SRC` 在 HAL 里过了一道 `HCPU_MPI_SBUS_ADDR()`
-（`bf0_hal_lcdc.c:1727`），显存落在 flash 时寄存器里拿到的是 `+0x50000000` 之后
-的地址。模型读 guest 走的是 CPU 视角的地址空间，所以取数前先过
-`sifli_sbus_to_cpu_addr()` —— 和 EPIC 的图层 `SRC` 是同一件事，窗口怎么划、
-那条 4 MB 边界为什么在那儿，见 §8.2、§8.3。PSRAM/SRAM 里的显存不在窗口内，
-原样通过，而这棵树里所有显存都在那儿。
+**SBUS 别名由 machine 映射**：`LAYER0_SRC` 在 HAL 里过了一道
+`HCPU_MPI_SBUS_ADDR()`（`bf0_hal_lcdc.c:1727`），显存落在 flash 时寄存器里拿到
+的是 `+0x50000000` 之后的地址。machine 把这个别名直接映射到同一块 flash
+（§8.2），所以模型按寄存器里的地址取数就行，不需要反算。
+
+**帧也可以由 `DPI_CTRL.DPI_EN` 触发**（plain DPI 屏）：写这一位等于 START，
+模型走同一条 `send_frame()`；`SETTING` 的 DPIL 掩码打开时，写这一位还会把
+IRQ 的 bit2/bit18（DPIL 的 STAT/RAW）置起来，对应 HAL 的同步等待。56x
+ramless 的帧入口又不同，见 §9.6。
 
 ### 9.3 EOF 中断是命门，不是可选项
 
@@ -886,6 +930,9 @@ IRQ.EOF → HAL_LCDC_IRQHandler → LCDC_TransCpltCallback → SendLayerDataCplt
 所以模型不能"把 START 收下就算了"——**必须在写 START 时就把整帧做完并置 EOF**，
 固件才不会被断言打死。`IRQ` 是**写 1 清**、不是读清：HAL 既裸轮询它
 （`bf0_hal_lcdc.c:2026`）又把读到的值写回去清（`:5784`），读清会让轮询死循环。
+
+> 56x 的 ramless DPI 是例外：LCDC 没有 EOF 可等，放信号量的是 PTC1 中断，
+> 见 §9.6。
 
 固件会等的两个 BUSY 位（`STATUS.LCD_BUSY`、`LCD_SINGLE.LCD_BUSY`）**恒读 0**，
 `WaitBusy()` 和 `WAIT_LCDC_SINGLE_BUSY()` 第一次判断就过，不必跑满超时。
@@ -958,6 +1005,59 @@ NV3041A、SH8603B、SPD2012、FT2308…）。两种情况下"面板返回自己�
 ⚠️ a128r16 这块屏的 ID 是 **`0x331100`**，不是 `0x530001`：`co5300.c:45-56` 按
 模组挑 ID，`AM196Q…`/`H0198S…` 一个都没定义，于是落到 `#else` 分支。模型不能
 偷懒——读回的 3 字节必须真的是 `0x331100`。
+
+### 9.6 56x：ramless DPI（PTC1 + EXTDMA）
+
+56x 的 RGB 屏（板子 `sf32lb56-lcd_n16r12n1` 的 HTM-H070A20，1024×600）没有
+GRAM。LCDC 扫的是 SRAM 里的行缓冲，PTC 程序按帧把行缓冲从 PSRAM 的显存里
+重新填满，填数由 EXTDMA 做。于是 **一次 draw 的完成信号来自 PTC1 中断，不是
+LCDC 的 EOF**：
+
+```
+EXTDMA 填完行 → PTC1.ISR.TCIF4 → HAL_LCDC_PTC_IRQHandler
+              → DPI_AUX_FSM_IRQHandler → DPI_HW_FSM_UPDATE_LAYER_DATA_DONE
+              → LCDC_TransCpltCallback → rt_sem_release(&draw_sem)
+```
+
+模型只实现 HAL 看得见的三个状态（`hw/display/sifli-ramless.c`，
+`0x40020000` / IRQ 68 加 EXTDMA 的 `0x40017000`）：
+
+- 写 `EXTDMA.CCR.EN` 之后 `CNDTR` 落 0，`DPI_HW_FSM_START()` 的等待才出得来；
+- 每次帧边界置 `PTC1.ISR` 的 TCIF4（bit3），并同时把 IER 的 TCIE4 打上，
+  `HAL_LCDC_PTC_IRQHandler()` 才能放 `draw_sem`；
+- 关屏时 `DPI_HW_FSM_STOP()` 往 `PTC1.MEM3` 写 `0xaabb0000`，PTC 停止程序把
+  `0xdead` OR 进低半，`WAIT_EXECUTE_CODE_DONE()` 等的是 `MEM3 & 0xffff`。模型
+  不执行停止程序，就在这个写动作上直接补 `0xdead`，同时停掉帧定时器、清
+  `EXTDMA.CCR.EN`——否则关屏路径等满 1 秒后 `HAL_LCDC_ASSERT()` 死循环，而且
+  驱动随后会 free 掉 PTC 表，定时器还在读会踩释放后的 SRAM。
+
+PTC 程序本身不解释。它是 guest SRAM 里的一张 16 相 × 8 通道 × 4 字表；
+`DPI_HW_FSM_START()` 把表地址留在装载通道的 **CM0AR**，而不是某个 PTC
+寄存器。通道号不固定：`DMA_SUPPORT_DYN_CHANNEL_ALLOC` 让 HAL 自己分配，
+板级 `dma_config.h` 又把 UART1 TX、UART2 RX 也挂在 DMA1 通道 5 上。模型
+因此扫描 DMA1 的八个通道，认**使能且 CPAR 指向 PTC1.TCR1**（`0x40020010`）
+的那一条——这是 `DPI_HW_FSM_START()` 给装载通道设的目标（`bf0_hal_lcdc.c:4320`）。
+`DPI_HW_FSM_UPDATE_LAYER_DATA()` 每帧补丁两个词——phase 7 ch3（图层指针，字
+偏移 234，即 `PTC_CH_DATA_CODE_ADDR(7,3)`）和 phase 8 ch7（中断使能，字偏移
+282）。模型读这两个词，就知道下一次帧边界该扫哪块显存、要不要报中断；报完
+把使能词写回 0，免得没有等画完的帧继续拉中断线。这段布局 56x 和 58x 共用
+（58x 的 DPI 启动走同一个补丁函数）；55x 是另一套（24 字、`3*(ch-1)+2`），
+57x 走 PTM、没有这张表，别照搬。
+
+**DPI 路径下 LCDC 不分块（暂按整屏画）。** 到 PTC 帧边界时 `LAYER0` 的
+`TL/BR` 已经被 `DPI_HW_FSM_START()` 改成 SRAM 行缓冲的范围（`SRC` 也换成了
+`sram_buf0`），不再是固件给的脏矩形，所以模型用 `sifli_lcdc_render_layer()`
+从 PTC 表里的图层指针整屏 blit。这对**整屏刷新**是对的——SDK 的
+`draw_rect_async()` 在验收例程里就是 `set_window(0,0,W-1,H-1)`；**部分刷新
+还没做**：那时光标指向的是只装脏矩形的紧凑 buffer，模型会把它当成整屏铺开，
+画面会错。要做对得在 `LayerUpdate` 写 `SRC` 时把 `TL/BR` 另外存一份，而
+`DPI_HW_FSM_START()` 自己也会写 `SRC`，得先把这两次写区分开。
+
+面板分辨率也不是 `-device` 给的——DPI 屏直接接在控制器上，没有 QSPI 面板设备
+可以问，machine 用 `sifli_lcdc_set_size()` 告诉控制器（56x 上是 1024×600）。
+
+**SBUS 别名见 §8.2**：machine 把 flash 的两个地址视图映射到同一块内存，
+LCDC 按寄存器里的地址直接读。
 
 ---
 
@@ -1451,6 +1551,10 @@ rotation`），以及**两个 EZIP 图层不能一前一后同框**。缩放**�
 
 **GPIO2 没有模型。** 只有 GPIO1 做了（§10.3），因为板子的触摸中断脚在它上面。
 GPIO2 的中断在 HCPU 上走另一套 `_EXT` 寄存器，读到的是 0——现在还不需要它。
+
+**56x ramless 的部分刷新没做。** `sifli_lcdc_render_layer()` 按整屏 blit，
+只覆盖验收例程的 `draw_rect_async(0,0,W-1,H-1)`；脏矩形的紧凑 buffer 会被当成
+整屏铺开。原因和做法见 §9.6。
 
 ### 14.2 有模型、但还没有真机证据
 

@@ -25,6 +25,12 @@
 # [18] 是两代 EPIC 的对照：同一个 CFG 值要在 52x 和 56x 下解出不同结果，
 # 所以它自己起两台机器，故意不走上面那个绑死 sf32lb52x 的 run()。
 #
+# [19] 是 56x 的 ramless 帧完成（PTC1 + EXTDMA）：要推时钟，所以和 [13]–[16]
+# 一样用 clock_step，只是 machine 换成 sf32lb56x。
+#
+# [20] 是 LCDC 的 DPI_CTRL 帧入口和 DPIL 中断：plain DPI 屏不发 COMMAND.START，
+# 由这一位触发；同样推时钟、走 56x。
+#
 # 用法：bash notes/qtest-sifli.sh
 #
 # 环境变量可覆盖：
@@ -36,6 +42,12 @@ BUILD=${SIFLI_QEMU_BUILD:-$HOME/build-sifli}
 QEMU=$BUILD/qemu-system-arm
 FAILED=0
 
+# 会话收尾见 qtest_run()：按应答条数判断跑完就杀进程。这两个值只是挂死兜底
+# （模型死循环时永远等不到应答）。EZIP 那几段要起 SDK 的 ezip_linux，资产和
+# 工具在 /mnt/e 上时启动偶尔慢，兜底放宽到 30 秒。可用环境变量覆盖。
+QTEST_TIMEOUT=${SIFLI_QTEST_TIMEOUT:-1}
+QTEST_TOOL_TIMEOUT=${SIFLI_QTEST_TOOL_TIMEOUT:-30}
+
 [ -x "$QEMU" ] || { echo "找不到 $QEMU，先跑 notes/build-sifli.sh"; exit 1; }
 
 # -accel qtest 是关键，不是省事：这台机器不带 -kernel，CPU 从全零 ROM 起跑，
@@ -45,19 +57,58 @@ FAILED=0
 # 掉、单独跑却次次通过的）。-accel qtest 下根本没有 vCPU 线程可崩，这一段
 # 又全是 MMIO 访问，不跑 CPU 结果不变。verify-sifli.sh 第 6 项的 GTIMR 也是
 # 同一个原因用了它。
+# qtest 不认 quit，命令跑完后进程也不会退出。脚本知道每发一条命令就收到一条
+# 以 "OK" 开头的应答，收齐后立即杀掉进程，无需固定等待。tmo（秒）只是兜底：
+# 模型死循环时读命令永远没有应答，别让整轮卡死。
+qtest_run() {
+    local tmo=$1 machine=$2
+    local -a cmds=()
+    local out pid n left started
+
+    shift 2
+    mapfile -t cmds
+    out=$(mktemp)
+    "$QEMU" -M "$machine" "$@" -qtest stdio \
+        < <(printf '%s\n' "${cmds[@]}") >"$out" 2>/dev/null &
+    pid=$!
+
+    # 启动和应答各给一份 tmo：冷启动慢不该吃掉模型应答的时间，死循环仍由
+    # 启动那一份兜住；收到第一条 OK 时重置一次。
+    n=0
+    started=0
+    left=$(( tmo * 100 ))
+    while [ "$n" -lt "${#cmds[@]}" ] && [ "$left" -gt 0 ]; do
+        n=$(grep -c '^OK' "$out" 2>/dev/null)
+        kill -0 "$pid" 2>/dev/null || break
+        if [ "$started" -eq 0 ] && [ "$n" -gt 0 ]; then
+            started=1
+            left=$(( tmo * 100 ))
+        fi
+        sleep 0.01
+        left=$(( left - 1 ))
+    done
+
+    # SIGTERM 在带 ezip-tool 的会话上要 25 秒才退（QEMU 主循环在等设备线程），
+    # 会把整轮拖慢；输出走 write(2)，SIGKILL 不会丢已经写出的应答。
+    kill -9 "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    tr -d '\r' < "$out"
+    rm -f "$out"
+}
+
 run() {
     # 不合并 stderr：那里的 [R ...]/[S ...] 是 qtest 的 trace，会打乱取值顺序
-    printf '%s\n' "$@" quit \
-        | timeout 30 "$QEMU" -M sf32lb52x -display none -accel qtest \
-              -serial none -qtest stdio 2>/dev/null | tr -d '\r'
+    printf '%s\n' "$@" \
+        | qtest_run "$QTEST_TIMEOUT" sf32lb52x -display none -accel qtest \
+              -serial none
 }
 
 # 面板是 -device 加进来的，所以要单独起一次机器。设备在 machine init 之后
 # 才建，面板 realize 时把自己反向注册给 LCDC 的 QSPI 总线。
 run_panel() {
-    printf '%s\n' "$@" quit \
-        | timeout 30 "$QEMU" -M sf32lb52x -display none -accel qtest \
-              -serial none -device sifli-lcd-panel -qtest stdio 2>/dev/null | tr -d '\r'
+    printf '%s\n' "$@" \
+        | qtest_run "$QTEST_TIMEOUT" sf32lb52x -display none -accel qtest \
+              -serial none -device sifli-lcd-panel
 }
 
 # 要用 clock_step 推时基的那几项走这一条，必须显式 -accel qtest。
@@ -67,12 +118,18 @@ run_panel() {
 # 是空实现，虚拟时钟就是它自己那个计数器），clock_step 只推计数器，读多少
 # 遍都准。
 #
-# 收尾靠 timeout：qtest 没有 quit 命令，stdin 关了它也不退出，所以每一轮
-# 都要等满这个超时。会话别起太多。
+# 收尾由 qtest_run 按应答条数负责；会话别起太多。
 run_clock() {
-    printf '%s\n' "$@" quit \
-        | timeout 30 "$QEMU" -M sf32lb52x -display none \
-              -serial none -accel qtest -qtest stdio 2>/dev/null | tr -d '\r'
+    printf '%s\n' "$@" \
+        | qtest_run "$QTEST_TIMEOUT" sf32lb52x -display none \
+              -serial none -accel qtest
+}
+
+# [19] 用：56x 的 ramless 帧完成同样要推时钟，但 machine 和寄存器都不同。
+run_clock_56x() {
+    printf '%s\n' "$@" \
+        | qtest_run "$QTEST_TIMEOUT" sf32lb56x -display none \
+              -serial none -accel qtest
 }
 
 out=$(run \
@@ -119,6 +176,17 @@ out=$(run \
     'readl 0x50081000' \
     'writel 0x50081004 0xffffffff' \
     'readl 0x50081000' \
+    \
+    'writel 0x20000300 0x11223344' \
+    'writel 0x20000310 0xdeadbeef' \
+    'writel 0x50081028 0x20000300' \
+    'writel 0x50081024 0x20000310' \
+    'writel 0x50081020 0x00000000' \
+    'writel 0x5008101c 0x000040c1' \
+    'readl 0x20000300' \
+    'readl 0x50081020' \
+    'readl 0x50081028' \
+    'readl 0x50081024' \
     \
     'write 0x20001000 0x10 0x13543276094d2bef98b96af719000000' \
     'writel 0x50006018 0x00030000' \
@@ -282,6 +350,16 @@ check 0x7        "ISR 置 GIF1|TCIF1|HTIF1"
 check 0x0        "IFCR 写 CGIF 后 ISR 清零"
 
 echo
+echo "[6b] DMA：CNDTR 为 0 时使能不搬"
+# 56x 的 PTC 代码装载器就是先置 EN、由 PTC 程序稍后写 CNDTR；模型若在使能
+# 时无条件搬一次，会把 CM0AR 提前推进 4 字节（peripherals.md §5.4）。这里用
+# 通道 2 走同一套 MEM2MEM 配置，CNDTR 预置 0，看四个寄存器都没动。
+check 0x11223344 "目的内存原样（零计数不搬）"
+check 0x0        "CNDTR 保持 0"
+check 0x20000300 "CM0AR 没被推进"
+check 0x20000310 "CPAR 没被推进"
+
+echo
 echo "[7] EZIP：解压到 AHB"
 # 12 个字节的明文 11 22 .. cc，raw deflate 之后 14 字节。走的是真实的解码路径：
 # PARA 选 MOD_GZIP + 输出到 AHB，写 CTRL.START 就出结果。
@@ -324,6 +402,153 @@ echo "[7d] EZIP：坏块只报错，不动目标"
 # 偏移 0xbb 指向还没解出来的地方，解码器必须拒绝而不是把内存读穿。
 check 0x8        "INT_MASK 置 BTYPE_ERR"
 check 0xdeadbeef "目标内存原样没动"
+
+echo
+echo "[7e] SBUS 别名：同一块内存挂两个地址"
+# HAL 的 HCPU_MPI_SBUS_ADDR() 只把 MPI CBUS 地址抬 0x50000000。machine 不对
+# 设备做反算，而是把每块 MPI 存储同时挂到 CBUS 和 SBUS 两个地址上：
+#   - 52x 的 boot 存储（验收板是 MPI1 PSRAM）在 0x10000000 / 0x60000000；
+#     `mpi1-psram=off` 换成 NOR flash 时，两个地址同样都挂。
+#   - 56x 的 PSRAM（MPI1）在 0x10000000 / 0x60000000，CBUS 视图只有 MPI1
+#     窗口的 4 MB；flash（MPI3）在 0x14000000 / 0x64000000。
+# 所以 CPU 从两个地址读到同样的字节，EZIP 拿 SBUS 地址也直接读对。
+#
+# 这一段用自己的会话，而 [8] 起的读取仍在上面那条长 vals 链里，所以进出
+# 这一段要把链上的位置存起来还回去。
+saved_vals=$vals
+saved_i=$i
+
+# 56x：14 字节的裸 deflate 流放进 flash（-kernel 落在 0x14000000），CPU 从
+# CBUS 和 SBUS 两个地址读，EZIP 用 SBUS 地址解。
+f=$(mktemp)
+printf '\x13\x54\x32\x76\x09\x4d\x2b\xef\x98\xb9\x6a\xf7\x19\x00' > "$f"
+out7e=$(printf '%s\n' \
+    'readl 0x14000000' \
+    'readl 0x64000000' \
+    'writel 0x40006018 0x00030000' \
+    'writel 0x40006008 0x20002000' \
+    'writel 0x40006004 0x64000000' \
+    'writel 0x4000600c 0x00000003' \
+    'writel 0x40006000 0x00000001' \
+    'readl 0x20002000' \
+    'readl 0x20002004' \
+    'readl 0x20002008' \
+    | qtest_run "$QTEST_TIMEOUT" sf32lb56x -display none -serial none \
+          -accel qtest -kernel "$f")
+rm -f "$f"
+vals=$(echo "$out7e" | grep '^OK 0x')
+i=0
+check 0x76325413 "56x CPU 读 flash CBUS 0x14000000"
+check 0x76325413 "56x CPU 读 flash SBUS 0x64000000"
+check 0x44332211 "56x EZIP 用 SBUS 地址解 flash：前 4 字节"
+check 0x88776655 "56x EZIP 用 SBUS 地址解 flash：次 4 字节"
+check 0xccbbaa99 "56x EZIP 用 SBUS 地址解 flash：末 4 字节"
+
+# 56x PSRAM：写 SBUS 0x60000000，CPU 从 CBUS 0x10000000 也要读到同一份；
+# 写 CBUS 也要能从 SBUS 看到。EZIP 用 SBUS 地址解 PSRAM 里的流。
+out7e=$(printf '%s\n' \
+    'write 0x60000000 0x10 0x13543276094d2bef98b96af719000000' \
+    'readl 0x60000000' \
+    'readl 0x10000000' \
+    'writel 0x603ffffc 0xcafebabe' \
+    'readl 0x103ffffc' \
+    'writel 0x60400000 0x5a5a5a5a' \
+    'readl 0x10400000' \
+    'writel 0x40006018 0x00030000' \
+    'writel 0x40006008 0x20002000' \
+    'writel 0x40006004 0x60000000' \
+    'writel 0x4000600c 0x00000003' \
+    'writel 0x40006000 0x00000001' \
+    'readl 0x20002000' \
+    'readl 0x20002004' \
+    'readl 0x20002008' \
+    'writel 0x60000000 0xdeadbeef' \
+    'readl 0x10000000' \
+    | qtest_run "$QTEST_TIMEOUT" sf32lb56x -display none -serial none \
+          -accel qtest)
+vals=$(echo "$out7e" | grep '^OK 0x')
+i=0
+check 0x76325413 "56x CPU 读 PSRAM SBUS 0x60000000"
+check 0x76325413 "56x CPU 从 CBUS 0x10000000 读到同一份"
+check 0xcafebabe "56x PSRAM CBUS 视图覆盖到 4 MB（0x103ffffc）"
+check 0 "56x PSRAM 的 CBUS 视图不越过 4 MB（0x10400000）"
+check 0x44332211 "56x EZIP 解 PSRAM 源：前 4 字节"
+check 0x88776655 "56x EZIP 解 PSRAM 源：次 4 字节"
+check 0xccbbaa99 "56x EZIP 解 PSRAM 源：末 4 字节"
+check 0xdeadbeef "56x 写 SBUS，CBUS 地址立即可见"
+
+# 52x 默认（mpi1-psram）：0x10000000 是 PSRAM 的 MPI1 CBUS 视图，
+# 0x60000000 是同一块 PSRAM 的 SBUS 视图。-kernel 把流放进 CBUS 视图，
+# CPU 从两个地址读到同一份，EZIP 从 SBUS 地址解。
+f=$(mktemp)
+printf '\x13\x54\x32\x76\x09\x4d\x2b\xef\x98\xb9\x6a\xf7\x19\x00' > "$f"
+out7e=$(printf '%s\n' \
+    'readl 0x10000000' \
+    'readl 0x60000000' \
+    'writel 0x50006018 0x00030000' \
+    'writel 0x50006008 0x20002000' \
+    'writel 0x50006004 0x60000000' \
+    'writel 0x5000600c 0x00000003' \
+    'writel 0x50006000 0x00000001' \
+    'readl 0x20002000' \
+    'readl 0x20002004' \
+    'readl 0x20002008' \
+    'writel 0x10000000 0xdeadbeef' \
+    'readl 0x60000000' \
+    'writel 0x60400000 0x5a5a5a5a' \
+    'readl 0x60400000' \
+    'writel 0x60fffffc 0xcafef00d' \
+    'readl 0x10fffffc' \
+    'writel 0x11000000 0x5a5a5a5a' \
+    'readl 0x11000000' \
+    | qtest_run "$QTEST_TIMEOUT" sf32lb52x -display none -serial none \
+          -accel qtest -kernel "$f")
+rm -f "$f"
+vals=$(echo "$out7e" | grep '^OK 0x')
+i=0
+check 0x76325413 "52x CPU 读 MPI1 PSRAM CBUS 0x10000000"
+check 0x76325413 "52x CPU 读 MPI1 PSRAM SBUS 0x60000000"
+check 0x44332211 "52x EZIP 用 SBUS 地址解 PSRAM：前 4 字节"
+check 0x88776655 "52x EZIP 用 SBUS 地址解 PSRAM：次 4 字节"
+check 0xccbbaa99 "52x EZIP 用 SBUS 地址解 PSRAM：末 4 字节"
+check 0xdeadbeef "52x 写 CBUS，SBUS 地址立即可见"
+check 0x5a5a5a5a "52x 0x60400000 的 PSRAM 读写正常"
+check 0xcafef00d "52x PSRAM CBUS 视图覆盖到 16 MB（0x10fffffc）"
+check 0 "52x PSRAM 的 CBUS 视图不越过 16 MB（0x11000000）"
+
+# 52x NOR 模式（mpi1-psram=off）：同一个 CBUS 窗口改成只读 XIP，SBUS 别名
+# 仍是它的另一个视图；PSRAM 是 0x60000000 下的另一块内存。
+f=$(mktemp)
+printf '\x13\x54\x32\x76\x09\x4d\x2b\xef\x98\xb9\x6a\xf7\x19\x00' > "$f"
+out7e=$(printf '%s\n' \
+    'readl 0x10000000' \
+    'readl 0x60000000' \
+    'writel 0x50006018 0x00030000' \
+    'writel 0x50006008 0x20002000' \
+    'writel 0x50006004 0x60000000' \
+    'writel 0x5000600c 0x00000003' \
+    'writel 0x50006000 0x00000001' \
+    'readl 0x20002000' \
+    'readl 0x20002004' \
+    'readl 0x20002008' \
+    'writel 0x60000000 0xdeadbeef' \
+    'readl 0x60000000' \
+    'writel 0x60400000 0x5a5a5a5a' \
+    'readl 0x60400000' \
+    | qtest_run "$QTEST_TIMEOUT" "sf32lb52x,mpi1-psram=off" \
+          -display none -serial none -accel qtest -kernel "$f")
+rm -f "$f"
+vals=$(echo "$out7e" | grep '^OK 0x')
+i=0
+check 0x76325413 "52x NOR CPU 读 flash CBUS 0x10000000"
+check 0x76325413 "52x NOR CPU 读 flash SBUS 0x60000000"
+check 0x44332211 "52x NOR EZIP 解 flash：前 4 字节"
+check 0x88776655 "52x NOR EZIP 解 flash：次 4 字节"
+check 0xccbbaa99 "52x NOR EZIP 解 flash：末 4 字节"
+check 0x76325413 "52x NOR 别名是只读的（写 0x60000000 被丢弃）"
+check 0x5a5a5a5a "52x NOR 模式下 0x60400000 仍是 PSRAM"
+vals=$saved_vals
+i=$saved_i
 
 echo
 echo "[8] EPIC：不透明填充"
@@ -877,7 +1102,7 @@ echo "[15] GTIMR：自由计数器，跟着 RTC_CR.LPCKSEL 变频"
 # 频率不是常数：RTC_CR.LPCKSEL 置位是 32 kHz 晶振，清零是约 10 kHz 的 RC
 # （复位默认清零），HAL_GetTick() 拿同一个位决定除 32768 还是除 10
 # （drv_common.c:342、:360），所以两边必须一致。两次读和后面变频的读数共用
-# 一次 qtest——clock_step 会话都要靠 timeout 收尾，多起一次就多等 30 秒。
+# 一次 qtest——多起一次就要多付一次进程启动和收尾的开销。
 out=$(run_clock \
     'readl 0x500c0034' \
     'clock_step 1000000' 'readl 0x500c0034' \
@@ -994,8 +1219,8 @@ epic_variant() {
         echo "writel $(_r 0x060) 0x20002000"
         echo "writel $(_r 0x000) 0x00000001"      # COMMAND.START
         echo 'read 0x20001000 0x4'
-    } | timeout 30 "$QEMU" -M "$_m" -display none -accel qtest \
-          -serial none -qtest stdio 2>/dev/null | tr -d '\r' \
+    } | qtest_run "$QTEST_TIMEOUT" "$_m" -display none -accel qtest \
+          -serial none \
       | grep -E '^OK' | tail -1
 }
 vals=$(printf '%s\n%s\n%s\n%s\n%s\n%s\n' \
@@ -1012,6 +1237,140 @@ check 0xe007e007 "56x：L1 参与合成"
 check 0x1f001f00 "52x：没有 L1 这一层"
 check 0xe007e007 "56x：L2 参与合成"
 check 0x1f001f00 "52x：没有 L2 这一层"
+
+echo
+echo "[19] 56x ramless：PTC1 帧完成中断与 EXTDMA 图层指针"
+# 56x 的 RGB 面板没有 GRAM，draw 的完成信号是 PTC1.ISR.TCIF4，不是 LCDC 的
+# EOF（peripherals.md §9.6）。模型不解 PTC 程序，读的是 PTC 装载通道 CM0AR
+# 指的那张表里被 HAL 补丁过的两个词：phase 7 ch3（图层指针，字偏移 234）、
+# phase 8 ch7（中断使能，字偏移 282）。通道号不是固定的——HAL 动态分配——
+# 所以模型按"使能、CPAR 指向 PTC1.TCR1"认出那条通道。
+#
+# 这里把装载器放在**通道 2**（不是通道 5），并另外开一条 CPAR 指向 USART1.RDR
+# 的诱饵通道 1（编号更靠前），它的表里使能词是 1、图层指针指向另一块显存。
+# 写死 CM0AR5 或"随便挑一条使能的通道"都会让 ISR/SRCAR 断言失败。
+#   0x20010000 + 234*4 = 0x200103a8  图层指针
+#   0x20010000 + 282*4 = 0x20010468  中断使能
+# 使能词为 0 时推过一帧不能报中断；写成 1 之后必须置 ISR/IER 的 bit3，把表里
+# 的指针搬进 EXTDMA.SRCAR，并且自己把使能词清掉（报一帧就收手）。
+out=$(run_clock_56x \
+    'readl 0x40020000' \
+    'writel 0x200103a8 0x60000000' \
+    'writel 0x20010468 0x00000000' \
+    'writel 0x200123a8 0x60002000' \
+    'writel 0x20012468 0x00000001' \
+    'writel 0x40001010 0x40004024' \
+    'writel 0x40001014 0x20012000' \
+    'writel 0x4000100c 0x00000000' \
+    'writel 0x40001008 0x000040c1' \
+    'writel 0x40001024 0x40020010' \
+    'writel 0x40001028 0x20010000' \
+    'writel 0x40001020 0x00000000' \
+    'writel 0x4000101c 0x000040c1' \
+    'writel 0x4001700c 0x00000100' \
+    'writel 0x40017008 0x00000001' \
+    'clock_step 20000000' \
+    'readl 0x40020000' \
+    'readl 0x40017010' \
+    'writel 0x20010468 0x00000001' \
+    'clock_step 20000000' \
+    'readl 0x40020000' \
+    'readl 0x40020008' \
+    'readl 0x40017010' \
+    'readl 0x4001700c' \
+    'readl 0x20010468' \
+    'writel 0x40020004 0x00000008' \
+    'readl 0x40020000' \
+    'clock_step 20000000' \
+    'readl 0x40020000' \
+    \
+    'writel 0x200113a8 0x60001000' \
+    'writel 0x20011468 0x00000001' \
+    'writel 0x40001024 0x40020010' \
+    'writel 0x40001028 0x20011000' \
+    'writel 0x40001020 0x00000000' \
+    'writel 0x4000101c 0x000040c1' \
+    'writel 0x40017008 0x00000001' \
+    'clock_step 20000000' \
+    'readl 0x40020000' \
+    'readl 0x40017010' \
+    'readl 0x20011468' \
+    \
+    'writel 0x40020004 0x00000008' \
+    'writel 0x400200d8 0xaabb0000' \
+    'readl 0x400200d8' \
+    'clock_step 20000000' \
+    'readl 0x40017008' \
+    'writel 0x20011468 0x00000001' \
+    'clock_step 20000000' \
+    'readl 0x40020000' \
+    \
+    'writel 0x40017008 0x00000001' \
+    'readl 0x40020000' \
+    'clock_step 20000000' \
+    'readl 0x40020000' \
+    'readl 0x40017010')
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check 0x0        "复位后 ISR 为空"
+check 0x0        "使能词为 0：一帧过去，没有中断"
+check 0x0        "使能词为 0：EXTDMA.SRCAR 没被写"
+check 0x8        "使能词置 1：ISR 置 TCIF4"
+check 0x8        "IER 置 TCIE4（HAL 靠它进中断）"
+check 0x60000000 "EXTDMA.SRCAR = 表里的图层指针"
+check 0x0        "EXTDMA.CNDTR 从 0x100 落 0（DPI_HW_FSM_START 等的是它）"
+check 0x0        "模型把使能词写回 0（一帧只报一次）"
+check 0x0        "ICR 写 1 清掉 ISR"
+check 0x0        "清完再推一帧，ISR 不再出现"
+# 驱动每次开始一帧都会把表地址写进装载通道的 CM0AR，关屏/开屏时旧表还会被
+# 释放。模型在 EXTDMA 使能时重新采样 CM0AR，否则后续帧还读旧地址。这里用
+# 两张不同位置的表走同一段寄存器序列。
+check 0x8        "换一张表（新 CM0AR）后，ISR 照样置 TCIF4"
+check 0x60001000 "新表的图层指针被搬进 EXTDMA.SRCAR"
+check 0x0        "新表的使能词也被写回 0"
+# DPI_HW_FSM_STOP() 往 MEM3 写 0xaabb0000，PTC 停止程序会 OR 进 0xdead，
+# WAIT_EXECUTE_CODE_DONE() 等的就是低半这 16 位；不补这一步，关屏路径
+# （rt_device_close / POWEROFF → HAL_LCDC_DeInit）会死等。
+check 0xaabbdead "关屏魔数写进 MEM3：模型补上 PTC 停止程序的 0xdead"
+check 0x0        "停止后 EXTDMA 的 EN 被清掉"
+# 使能词在上一步已被帧边界清 0，只看"再推一帧"是打不挂的；把它重新置 1，
+# 定时器若还活着就会重新采样 CM0AR、报出 TCIF4。
+check 0x0        "停止后帧定时器不再跑：使能词再置 1 也不报中断"
+check 0x0        "重新使能 EXTDMA：推时钟前不报中断"
+check 0x8        "停止后重开：定时器重新装起来，下一帧照报 TCIF4"
+check 0x60001000 "重开后的帧仍从装载通道的表取图层指针"
+
+echo
+echo "[20] LCDC：DPI_CTRL 触发帧与 DPIL 中断"
+# plain DPI 屏不发 COMMAND.START：HAL 写 DPI_CTRL.DPI_EN 就等于发一帧
+# （bf0_hal_lcdc.c:1936/1940）。SETTING 的 DPIL 掩码打开时，同步等待看的是
+# IRQ 的 bit2/bit18。正例钉三件事：帧路径真的跑了（EOF 位也起来）、DPIL 的
+# STAT/RAW 置起、写 1 清之后线落下。随后关掉 DPIL 掩码重发一帧：RAW 仍要
+# 反映事件，STAT 不该再置——只测正例的话，一个无视掩码的实现也能过。
+out=$(run_clock_56x \
+    'writel 0x20000000 0x001f001f' \
+    'writel 0x4000801c 0x10008000' \
+    'writel 0x40008020 0x00000000' \
+    'writel 0x40008024 0x00000001' \
+    'writel 0x4000802c 0x20000000' \
+    'writel 0x40008080 0x00000400' \
+    'writel 0x4000800c 0x00000005' \
+    'readl 0x40008008' \
+    'writel 0x400080bc 0x00000001' \
+    'readl 0x40008008' \
+    'writel 0x40008008 0x00050005' \
+    'readl 0x40008008' \
+    'writel 0x4000800c 0x00000001' \
+    'writel 0x400080bc 0x00000001' \
+    'readl 0x40008008' \
+    'readl 0x400080bc')
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check 0x0     "DPI_EN 之前 IRQ 为空"
+check 0x50005 "DPI_EN 后 EOF 与 DPIL 的 STAT/RAW 同时置起"
+check 0x0     "写 1 清后 IRQ 读回 0"
+check 0x50001 "DPIL 掩码关闭：RAW 仍置，STAT 不置"
+check 0x1     "DPI_CTRL 读回 DPI_EN"
 
 echo
 if [ "$FAILED" -eq 0 ]; then

@@ -10,7 +10,7 @@
 | 文件 | 用途 |
 |---|---|
 | `build-sifli.sh` | 本地构建（configure 过就跳过，日常只跑 ninja） |
-| `verify-sifli.sh` | 一条命令跑完十一项检查，退出码可直接进 CI |
+| `verify-sifli.sh` | 一条命令跑完十三项检查，退出码可直接进 CI |
 | `qtest-sifli.sh` | 单独验外设写路径，被 verify 的第 7 项调用 |
 | `qtest-touch.py` | `qtest-sifli.sh` 的第 [17] 项：触控链，要 qtest 和 QMP 交错 |
 | `peripherals.md` | 外设模型是怎么设计的、怎么加新的 |
@@ -73,8 +73,8 @@ qemu-system-aarch64     ~116 MB
 
 ```bash
 cd ~/build-sifli
-./qemu-system-arm     -M help | grep sf32lb52x
-./qemu-system-aarch64 -M help | grep sf32lb52x
+./qemu-system-arm     -M help | grep -E 'sf32lb5(2|6)x'
+./qemu-system-aarch64 -M help | grep -E 'sf32lb5(2|6)x'
 ```
 
 两边都必须输出：
@@ -234,9 +234,97 @@ xp /1wx 0x60417afc
 具体取整值取决于模型怎么算，但这四处各不相同就说明图层位置和混合顺序是对的**
 ——位置错一个像素，采样点就会落到另一个区域上，值立刻不对。
 
-这一项同时验到了 PSRAM：`.RW_PSRAM_NON_RET` 有 0x868a0 字节，`hello_world`
-里这个段是 0，所以第 9 项从来没碰过 PSRAM。顺带也验了 EPIC 的两条地址通路
+这一项同时验到了 PSRAM 数据：`.RW_PSRAM_NON_RET` 有 0x868a0 字节。`hello_world`
+里这个段是 0，第 9 项碰的是 MPI1 PSRAM 的取指通路（ptab 的
+`exec: {region: psram1}`），数据区没有负载。顺带也验了 EPIC 的两条地址通路
 ——`AHB_MEM` 走 CPU 地址、图层 `SRC` 走 SBUS 别名，见 `peripherals.md` §8.2。
+
+#### 56x 示例固件 —— ramless DPI 与 PTC 完成中断
+
+同一个 `example/hal/epic` 换 56x 板子编，盖住 52x 上不存在的一整条链：56x 的
+RGB 屏没有 GRAM，`draw_rect_async` 靠 PTC1 中断放 `draw_sem`，不是 LCDC 的 EOF
+（`peripherals.md` §9.6）；EPIC 的图层 buffer 在 56x 的 PSRAM
+（0x60000000 起），flash 的 SBUS 别名在 0x64000000，两边不冲突（§8.2）。
+PTC 模型不发帧完成中断的话，`draw_core()` 会打 `lcd_timeout_error`
+然后断言，所以这一项是 56x 显示通路唯一的验收。
+
+```bash
+cd <SDK>/example/hal/epic/project
+scons --board=sf32lb56-lcd_n16r12n1_hcpu -j8
+
+cd ~/build-sifli
+timeout 120 ./qemu-system-arm -M sf32lb56x \
+  -display none -serial file:/tmp/epic56.log \
+  -monitor unix:/tmp/mon.sock,server=on,wait=off \
+  -kernel <SDK>/example/hal/epic/project/build_sf32lb56-lcd_n16r12n1_hcpu/main.elf
+```
+
+56x machine 和 52x 在同一个二进制里，用平时那个 `~/build-sifli` 就行；如果
+另外开过构建目录（比如 worktree 的 `~/build-sifli-56x`），把 `cd` 换过去，
+跑 `verify-sifli.sh` 时用 `SIFLI_QEMU_BUILD=` 指同一个目录。
+
+等串口出现 `EPIC blend succeeded` 和 `draw_rect_async called`（一秒以内），
+然后从 monitor 截图：
+
+```
+screendump /tmp/epic56.ppm
+```
+
+面板是 1024×600（HTM-H070A20），buffer2 的行宽也是 1024 像素。采样点同 52x
+那一项，但这次读的是 **screendump 的像素**，不是 buffer2：这些像素只可能来自
+`sifli_lcdc_render_layer()`，而它只在 PTC 帧边界被调用。`-display none` 下
+screendump 照样有东西可截（面板不在时 LCDC 的 console 仍在），不需要 SDL。
+
+| 区域 | 采样点 | 期望 RGB888 |
+|---|---|---|
+| 只有前景（蓝，alpha 128） | (60,60) | `(0,0,132)` |
+| 前景与背景重叠 | (120,120) | `(132,0,66)` |
+| 只有背景（红，alpha 128） | (220,180) | `(132,0,0)` |
+| 画布（没画到） | (300,300) | `(0,0,0)` |
+
+`verify-sifli.sh` 第 12 项会自动跑这一遍，并在串口里找
+`draw_core timeout` / `lcd_timeout_error` / `Assertion failed`；出现任何一个都
+算失败。固件路径用 `SIFLI_EPIC56_FW=` 覆盖，传 `-` 跳过。
+
+#### 56x tick 双路 —— HCLK / FREQ_SCALING
+
+56x 没有 52x 的 HRC48/60 固定 tick 源：`drv_common.c` 只给 52x/57x 定义
+`SYSTICK_HIGH_PRICISION_FIXED_CLK_SUPPORT`。不开 `BSP_PM_FREQ_SCALING` 时
+SysTick 数 HCLK；开了则数 tick clock（LXT/2 = 16 kHz，`LOAD=16`）。固件对
+RCC 的配置不同，**两条都要真固件跑**——52x 就是靠这个发现 `refclk` 没接、
+帧循环快了 25 倍。
+
+`sf32lb56-lcd_n16r12n1` 是 ramless LCD，SDK 的 `drv_lcd.c` 禁止
+`BSP_USING_RAMLESS_LCD` 和 `BSP_PM_FREQ_SCALING` 同时打开；而
+`BSP_USING_PM` 打开后空闲线程会进 standby，模型还没实现 sleep/wake，tick
+会冻在 `sifli_standby_handler`。所以用 `hello_world`，把 tick 分支单独
+打开、不启用 PM 框架——验的是 tick clock 这条链，不是 PM 睡眠。
+
+```bash
+rm -rf /tmp/tick56-hclk /tmp/tick56-ref
+cp -a <SDK>/example/get-started/hello_world/rtt /tmp/tick56-hclk
+cp -a <SDK>/example/get-started/hello_world/rtt /tmp/tick56-ref
+echo '# CONFIG_BSP_USING_LCD is not set' >> /tmp/tick56-hclk/project/proj.conf
+cp /tmp/tick56-hclk/project/proj.conf /tmp/tick56-ref/project/proj.conf
+# ref 那份打开 tick 分支和 BTIM1（HAL_Delay_us 要用；缺失会在
+# hal_delay_us_timer_init 里断言）
+echo 'CONFIG_BSP_USING_BTIM1=y' >> /tmp/tick56-ref/project/proj.conf
+sed -i 's/^#endif$/#define BSP_PM_FREQ_SCALING 1\n\n#endif/' \
+    /tmp/tick56-ref/project/rtconfig_project.h
+
+source <SDK>/export.sh
+for d in /tmp/tick56-hclk /tmp/tick56-ref; do
+    (cd "$d/project" && scons --board=sf32lb56-lcd_n16r12n1_hcpu -j8)
+done
+mkdir -p ~/build-sifli-fw/tick56-hclk ~/build-sifli-fw/tick56-refclk
+cp /tmp/tick56-hclk/project/build_*/main.elf ~/build-sifli-fw/tick56-hclk/
+cp /tmp/tick56-ref/project/build_*/main.elf ~/build-sifli-fw/tick56-refclk/
+```
+
+`verify-sifli.sh` 第 13 项从符号表读 `rt_tick`，墙钟 3 秒前后各读一次：
+两路都应约 3000 拍。它还用 `hal_delay_us_timer` 符号确认 ref 那份真的编进了
+FREQ_SCALING 分支。路径用 `SIFLI_TICK56_FW_HCLK=` /
+`SIFLI_TICK56_FW_REFCLK=` 覆盖。
 
 #### `example_ezip` 用例 —— co-engine（EZIP 解压直接喂 EPIC）
 
@@ -565,6 +653,8 @@ ERROR: space prohibited after that '&' (ctx:WxW)
 # 默认 0x10000000；显式给 QSPI2 的基址会 fault（固件按 0x10000000 链接，取不到向量表）
 ./qemu-system-arm -M sf32lb52x,flash-base=0x12000000 -nographic -kernel <fw.elf>
 ./qemu-system-arm -M sf32lb52x,flash-size=0x800000 -nographic -kernel <fw.elf>
+# MPI1 接 NOR（只读 XIP）而不是验收板的 PSRAM 时
+./qemu-system-arm -M sf32lb52x,mpi1-psram=off -nographic -kernel <fw.elf>
 ```
 
 ### ⑥ 提交完整性
@@ -592,15 +682,15 @@ SIFLI_REAL_FW=- bash notes/verify-sifli.sh       # 跳过固件那一项
 ```
 
 第 10、11 项各自要一个例程固件，路径不合适就用 `SIFLI_EZIP_FW=` / `SIFLI_EPIC_FW=`
-覆盖（`SIFLI_EZIP_TOOL=` 指宿主的 `ezip_linux`）；固件或工具不在就整项 `[SKIP]`，
-不会假装通过。
+覆盖（`SIFLI_EZIP_TOOL=` 指宿主的 `ezip_linux`）；第 12 项要 56x 的 EPIC 固件，
+用 `SIFLI_EPIC56_FW=` 覆盖。固件或工具不在就整项 `[SKIP]`，不会假装通过。
 
 `verify-sifli.sh` 到真实板子固件为止。模型本身另有两个脚本，都是同一个口径
 （全过退出码 0，缺资产 `[SKIP]` 不算失败）：
 
-| 脚本 | 项数 | 管什么 |
+| 脚本 | 段数 | 管什么 |
 |---|---|---|
-| `notes/qtest-sifli.sh` | 21 | 按人写的值敲寄存器，查模型**读写路径**。不需要 SDK，进 CI |
+| `notes/qtest-sifli.sh` | 31 | 按人写的值敲寄存器，查模型**读写路径**。不需要 SDK，进 CI |
 | `notes/realboard/run.sh` | 3 场景 | 真实板子固件，查 **HAL 自己算出来的寄存器**对不对。见 §2② |
 
 ```bash
@@ -608,12 +698,17 @@ SIFLI_QEMU_BUILD=~/build-sifli bash notes/qtest-sifli.sh
 bash notes/realboard/run.sh
 ```
 
-十一项检查，全部通过退出码 0，可直接进 CI：
+qtest 全套约 5 秒。QEMU 的 qtest 会话不认 `quit`：命令跑完后进程也不会退出。
+脚本按"发了几条命令就应收几条 `OK`"判断应答收齐，收齐后 SIGKILL（SIGTERM 在
+带 ezip-tool 的会话上要 25 秒才退）。`SIFLI_QTEST_TIMEOUT` /
+`SIFLI_QTEST_TOOL_TIMEOUT`（默认 1/30 秒）只是模型挂死时的兜底，不要改回 30/90 秒。
+
+十三项检查，全部通过退出码 0，可直接进 CI：
 
 | # | 检查 | 性质 |
 |---|---|---|
 | 1 | 两个二进制都编出来了 | |
-| 2 | 两个二进制里 `-M help` 都能看到 sf32lb52x | |
+| 2 | 两个二进制里 `-M help` 都能看到 sf32lb52x、sf32lb56x；56x 拒绝 `flash-base=0x10000000` | |
 | 3 | checkpatch 0 errors 0 warnings | |
 | 4 | 工作区行尾是 LF（不是 CRLF） | |
 | 5 | 提交带 Signed-off-by 且与 author 一致 | |
@@ -623,12 +718,16 @@ bash notes/realboard/run.sh
 | **9** | **真实板子固件跑到 `main()` 和 msh 提示符** | **真正的验收** |
 | 10 | EZIP 例程四条解码与资产逐字节一致 | 结果正确性 |
 | 11 | EPIC 例程混合出来的像素对 | 结果正确性 |
+| 12 | 56x EPIC 例程：ramless DPI 帧画到屏上，像素对 | 结果正确性 |
+| 13 | 56x 真固件 tick 双路（HCLK / FREQ_SCALING），3 秒约 3000 拍 | 结果正确性 |
 
 **第 9 项才是关键。** 第 6–8 项都够不着 HAL：第 6、7 只读几个寄存器，
 **模型写错了照样能过**——`peripherals.md` §12.2 那个 DWT 映射错位的坑就骗过了
 它们全部。只有 SDK 原样构建的真实板子固件、一行不改地跑到 `main()`，才能证明
 整个 HAL 真的在模型上跑起来了——时钟树、电源、RTC、MPI、音频、控制台，整条链路。
-第 10、11 项再用例程自带的结果验一遍**算得对不对**。
+第 10–13 项再用例程自带的结果验一遍**算得对不对**。第 12 项另外盖住 56x 独有的
+ramless DPI 帧路径：PTC1 不报帧完成中断的话，固件的 `draw_core()` 会超时断言。
+第 13 项用 `rt_tick` 的墙钟速率钉住 56x 的两条 tick 时钟路径。
 
 **第 8 项补的是第 6、7 项够不着的另一半**：寄存器读写对，不等于像素出去了。
 它往显存放一块已知颜色、START、再让 monitor `screendump` 截图，然后解 PPM
@@ -642,6 +741,8 @@ bash notes/realboard/run.sh
 □ 真实板子固件能跑出 "Hello world!" 和 msh 提示符（不带 -semihosting）
 □ ezip 例程四句 [EZIP]Output is correct.
 □ epic 例程打 "EPIC blend succeeded"
+□ 56x epic 例程打 "draw_rect_async called"，screendump 里 (60,60) 是蓝
+□ 56x tick 双路：HCLK / FREQ_SCALING 各跑一次，3 秒 rt_tick 差约 3000
 □ checkpatch 0 errors 0 warnings
 □ git ls-files --eol 显示 w/lf（不是 w/crlf）
 □ git diff --stat 只有自己的改动

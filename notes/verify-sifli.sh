@@ -8,17 +8,18 @@
 # 全部通过退出码为 0，有失败为 1（可直接用于 CI）。
 #
 # 环境变量可覆盖：
-#   SIFLI_QEMU_SRC    源码树   （默认 ~/code/sifli-qemu）
+#   SIFLI_QEMU_SRC    源码树   （默认脚本所在仓库）
 #   SIFLI_QEMU_BUILD  构建目录 （默认 ~/build-sifli）
 #   SIFLI_REAL_FW     真实板子固件；传 "-" 跳过那一项
 #   SIFLI_EZIP_FW     例程固件；传 "-" 跳过那一项
 #   SIFLI_EZIP_TOOL   宿主的 ezip 解码器（私有格式要用）
 #   SIFLI_EPIC_FW     EPIC 例程固件；传 "-" 跳过那一项
+#   SIFLI_EPIC56_FW   56x EPIC 例程固件；传 "-" 跳过那一项
 #   SIFLI_ARM_NM      arm-none-eabi-nm（要从固件里读 buffer2 的地址）
 
 set -u
 
-SRC=${SIFLI_QEMU_SRC:-$HOME/code/sifli-qemu}
+SRC=${SIFLI_QEMU_SRC:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
 BUILD=${SIFLI_QEMU_BUILD:-$HOME/build-sifli}
 
 FAILED=0
@@ -48,12 +49,93 @@ echo
 echo "[2] machine 可见性 —— 两个二进制都要有"
 for bin in qemu-system-arm qemu-system-aarch64; do
     [ -x "$BUILD/$bin" ] || { skip "$bin 不存在"; continue; }
-    if "$BUILD/$bin" -M help 2>&1 | grep -q '^sf32lb52x'; then
-        pass "$bin 能看到 sf32lb52x"
-    else
-        fail "$bin 里没有 sf32lb52x —— 检查 TypeInfo 的 .interfaces"
-    fi
+    for m in sf32lb52x sf32lb56x; do
+        if "$BUILD/$bin" -M help 2>&1 | grep -q "^$m"; then
+            pass "$bin 能看到 $m"
+        else
+            fail "$bin 里没有 $m —— 检查 TypeInfo 的 .interfaces"
+        fi
+    done
 done
+
+# MPI1 在 56x 上是 PSRAM。flash-base 与它冲突有两种：镜像的 CBUS 段伸进
+# PSRAM 的 CBUS 窗口（基址低到 0x10000000-flash-size 附近），或 flash 的
+# SBUS 别名伸进 PSRAM 的 SBUS 视图（基址落在窗口上方）。两侧都拒绝。拒绝
+# 侧取窗口内部、下边界后的第一字节和上边界前一字节；放行侧取两个开区间
+# 端点、影子区后的第一个地址和 MPI5 的非默认基址。"放行"以 qtest 不退出
+# （124）为准，不依赖某个具体错误码；再用一个小内核确认基址真的被用了。
+if [ -x "$BUILD/qemu-system-arm" ]; then
+    err=$(mktemp)
+    bad=""
+    for base in 0x0ff00000 0xc0000000 0x10000000 0x10200000 0x103fffff 0x107fffff; do
+        timeout 5 "$BUILD/qemu-system-arm" -M sf32lb56x,flash-base=$base \
+            -accel qtest -display none -serial none -qtest stdio \
+            </dev/null >/dev/null 2>"$err"
+        rc=$?
+        if [ "$rc" -eq 124 ]; then
+            bad="$base 没被拒绝（qemu 一直跑着）"
+        elif ! grep -q 'MPI1 PSRAM' "$err"; then
+            bad="$base 退出 $rc，错误信息不对：$(tail -1 "$err")"
+        fi
+        [ -n "$bad" ] && break
+    done
+    if [ -z "$bad" ]; then
+        # 默认 flash-base 0x14000000 要等 psram-size 涨到 0x4000000 以上才
+        # 冲突；不带 flash-base 键，只有 machine init 的复检能挡住它。
+        timeout 5 "$BUILD/qemu-system-arm" -M sf32lb56x,psram-size=0x8000000 \
+            -accel qtest -display none -serial none -qtest stdio \
+            </dev/null >/dev/null 2>"$err"
+        rc=$?
+        if [ "$rc" -eq 124 ] || ! grep -q 'MPI1 PSRAM' "$err"; then
+            bad="psram-size=0x8000000 没让默认 flash-base 被拒绝"
+        fi
+    fi
+    if [ -z "$bad" ]; then
+        # 下界用加法而不是减法：flash-size 超过 0x10000000 时相减会回绕，
+        # 守卫就什么也拦不住了。
+        timeout 5 "$BUILD/qemu-system-arm" \
+            -M sf32lb56x,flash-base=0x0f000000,flash-size=0x20000000 \
+            -accel qtest -display none -serial none -qtest stdio \
+            </dev/null >/dev/null 2>"$err"
+        rc=$?
+        if [ "$rc" -eq 124 ] || ! grep -q 'MPI1 PSRAM' "$err"; then
+            bad="flash-size=0x20000000 时下边界回绕了"
+        fi
+    fi
+    for base in 0x0f000000 0x10800000 0x1C000000; do
+        [ -n "$bad" ] && break
+        timeout 5 "$BUILD/qemu-system-arm" -M sf32lb56x,flash-base=$base \
+            -accel qtest -display none -serial none -qtest stdio \
+            </dev/null >/dev/null 2>"$err"
+        rc=$?
+        if grep -q 'MPI1 PSRAM' "$err"; then
+            bad="$base 被错误拒绝"
+        elif [ "$rc" -ne 124 ]; then
+            bad="$base 没起来（退出 $rc）：$(tail -1 "$err")"
+        fi
+    done
+    if [ -z "$bad" ]; then
+        f=$(mktemp)
+        printf '\x44\x33\x22\x11' > "$f"
+        probe=$(printf 'readl 0x10800000\nreadl 0x60800000\n' | \
+            timeout 5 "$BUILD/qemu-system-arm" \
+                -M sf32lb56x,flash-base=0x10800000 \
+                -accel qtest -display none -serial none -qtest stdio \
+                -kernel "$f" 2>/dev/null)
+        rm -f "$f"
+        got=$(printf '%s\n' "$probe" | grep '^OK 0x' \
+              | sed 's/^OK 0x0*//' | tr '\n' ' ')
+        if [ "$got" != "11223344 11223344 " ]; then
+            bad="0x10800000 的 flash 没映射到该地址（读到：${got:-无}）"
+        fi
+    fi
+    if [ -n "$bad" ]; then
+        fail "flash-base=$bad"
+    else
+        pass "56x 只拒绝 MPI1 PSRAM 的影子区（开区间 0x0f000000–0x10800000）"
+    fi
+    rm -f "$err"
+fi
 echo
 
 # ------------------------------------------------------- 3. 格式（checkpatch）
@@ -61,6 +143,9 @@ echo "[3] 代码格式"
 NEW_FILES="hw/arm/sifli-sf32lb52x.c
 include/hw/arm/sf32lb52x.h
 hw/arm/sf32lb52x-periph.c
+hw/arm/sf32lb56x-periph.c
+hw/arm/sifli-sf32lb56x.c
+include/hw/arm/sf32lb56x.h
 hw/char/sifli-usart.c
 include/hw/char/sifli-usart.h
 hw/dma/sifli-dma.c
@@ -76,6 +161,8 @@ hw/display/sifli-lcdc.c
 include/hw/display/sifli-lcdc.h
 hw/display/sifli-lcd-panel.c
 include/hw/display/sifli-lcd-panel.h
+hw/display/sifli-ramless.c
+include/hw/display/sifli-ramless.h
 hw/i2c/sifli-i2c.c
 include/hw/i2c/sifli-i2c.h
 hw/input/touch-panel.c
@@ -725,6 +812,261 @@ EOF
         fi
         rm -f "$ser"
     fi
+fi
+echo
+
+# ------------------------------------------- 12. 真实板子固件：56x ramless
+# 56x 板子的 RGB 屏没有 GRAM：LCDC 扫的是 SRAM 行缓冲，PTC1 按帧把它们从 PSRAM
+# 的显存里重新填满，一次 draw 的完成信号来自 PTC1 中断而不是 LCDC 的 EOF
+# （peripherals.md §9.6）。PTC 模型不报这一帧完成，固件的 draw_core() 就会
+# lcd_timeout_error 然后断言。EPIC 的图层地址在 56x 上也不做 52x 的 SBUS 平移
+# （§8.2），所以这一项同时钉住两处跨系列差异。
+#
+# 像素从 screendump 的 PPM 里取，不从 buffer2 读：屏上的像素只可能由
+# sifli_lcdc_render_layer() 在 PTC 帧边界画进去，而 buffer2 里的值在 EPIC
+# 混合完成时就有了，证明不了 draw 走通。
+#
+# 构建：
+#   cd <SDK>/example/hal/epic/project
+#   scons --board=sf32lb56-lcd_n16r12n1_hcpu -j8
+echo "[12] 真实板子固件（sf32lb56-lcd_n16r12n1 epic + ramless DPI）"
+EPIC56_FW=${SIFLI_EPIC56_FW:-$HOME/code/sifli-sdk/example/hal/epic/project/build_sf32lb56-lcd_n16r12n1_hcpu/main.elf}
+if [ "$EPIC56_FW" = "-" ]; then
+    skip "按要求跳过"
+elif [ ! -f "$EPIC56_FW" ]; then
+    skip "固件不存在，先用 scons 构建：$EPIC56_FW"
+elif ! command -v nc >/dev/null 2>&1 || ! nc -h 2>&1 | grep -q -- '-U'; then
+    skip "没有支持 -U 的 nc，发不了 screendump 给 monitor"
+elif ! command -v python3 >/dev/null 2>&1; then
+    skip "没有 python3，解不了 PPM"
+else
+    ser=$(mktemp)
+    sock=$(mktemp -u)
+    log=$(mktemp)
+    ppm=$(mktemp -u).ppm
+
+    timeout 120 "$BUILD/qemu-system-arm" -M sf32lb56x \
+        -display none -serial "file:$ser" \
+        -monitor unix:$sock,server=on,wait=off \
+        -kernel "$EPIC56_FW" > "$log" 2>&1 &
+    qpid=$!
+
+    for _ in $(seq 1 900); do
+        grep -q 'draw_rect_async called' "$ser" 2>/dev/null && break
+        grep -q 'EPIC blend failed' "$ser" 2>/dev/null && break
+        kill -0 "$qpid" 2>/dev/null || break
+        sleep 0.1
+    done
+
+    # 截屏要等 PTC 把图层画进 LCDC 的影子显存。轮询到像素对上为止，不固定
+    # sleep —— CI 慢机上第一帧可能还没到。
+    got=""
+    for _ in $(seq 1 20); do
+        rm -f "$ppm"
+        printf 'screendump %s\n' "$ppm" | timeout 10 nc -U -q 1 "$sock" \
+            >/dev/null 2>&1
+        for _ in $(seq 1 30); do
+            [ -s "$ppm" ] && break
+            sleep 0.1
+        done
+        got=$(python3 - "$ppm" <<'PY' 2>&1
+import sys
+
+try:
+    raw = open(sys.argv[1], 'rb').read()
+except OSError:
+    print('没有截到图')
+    sys.exit()
+if raw[:2] != b'P6':
+    print('不是 P6 PPM')
+    sys.exit()
+
+i, tok = 2, []
+while len(tok) < 3:
+    while raw[i:i + 1].isspace():
+        i += 1
+    if raw[i:i + 1] == b'#':
+        while raw[i:i + 1] and raw[i:i + 1] != b'\n':
+            i += 1
+        continue
+    j = i
+    while raw[j:j + 1] and not raw[j:j + 1].isspace():
+        j += 1
+    if j == i:
+        print('PPM 头解析失败')
+        sys.exit()
+    tok.append(int(raw[i:j]))
+    i = j
+i += 1
+w, h = tok[0], tok[1]
+
+# 行距按 pixman 的 4 字节对齐，和 [8] 一样两个都试，以文件长度为准。
+tight, aligned = w * 3, (w * 3 + 3) & ~3
+if len(raw) - i == tight * h:
+    pitch = tight
+elif len(raw) - i == aligned * h:
+    pitch = aligned
+else:
+    print('PPM 数据长度对不上')
+    sys.exit()
+
+def px(x, y):
+    o = i + y * pitch + x * 3
+    return tuple(raw[o:o + 3])
+
+# 期望值从固件的 RGB565 常量推出，不是截屏抄回来的：5 位通道值 16 扩展到
+# 8 位是 16*255/31≈132；alpha 128 混到黑底是 132*128/255≈66；重叠点是红底
+# 上再混蓝，得 (132,0,66)。
+checks = [
+    (60, 60, (0, 0, 132), '只有前景（蓝 alpha 128）'),
+    (120, 120, (132, 0, 66), '前景与背景重叠'),
+    (220, 180, (132, 0, 0), '只有背景（红 alpha 128）'),
+    (300, 300, (0, 0, 0), '画布'),
+]
+if (w, h) != (1024, 600):
+    print('尺寸是 %dx%d，期望 1024x600' % (w, h))
+else:
+    for x, y, want, what in checks:
+        have = px(x, y)
+        if have != want:
+            print('%s：(%d,%d) 是 %s，期望 %s' % (what, x, y, have, want))
+            break
+    else:
+        print('pass')
+PY
+)
+        [ "$got" = pass ] && break
+        sleep 0.2
+    done
+
+    kill "$qpid" 2>/dev/null
+    wait "$qpid" 2>/dev/null
+    rm -f "$sock"
+
+    bad=""
+    for m in 'EPIC blend succeeded' 'draw_rect_async called'; do
+        grep -q "$m" "$ser" 2>/dev/null || bad="$bad; 串口没看到 \"$m\""
+    done
+    if grep -qE 'draw_core timeout|lcd_timeout_error|Assertion failed|fatal error' \
+            "$ser" 2>/dev/null; then
+        bad="$bad; 串口出现 draw 超时/断言"
+    fi
+
+    if [ "$got" = pass ] && [ -z "$bad" ]; then
+        pass "1024x600 DPI 帧画到屏上，EPIC 四个采样点颜色对"
+    else
+        fail "56x 帧不对：${got}${bad}"
+        sed 's/\x1b\[[0-9;]*m//g' "$ser" | tail -4 | sed 's/^/         /'
+    fi
+    rm -f "$ser" "$log" "$ppm"
+fi
+echo
+
+# ------------------------------------------- 13. 真实板子固件：56x tick 双路
+# 56x 没有 52x 那套 HRC48/60 固定源：drv_common.c 只给 52x/57x 定义
+# SYSTICK_HIGH_PRICISION_FIXED_CLK_SUPPORT，所以 tick 走 RCC 的两条路：
+#   - BSP_PM_FREQ_SCALING 未定义：SysTick 数 HCLK，LOAD = HCLK/1000；
+#   - 定义了：SysTick 数 tick clock（LXT/2 = 16 kHz），LOAD = 16。
+# 固件对两条路的 RCC 配置不同，只跑一条会静默错另一条（52x 就是这样发现
+# refclk 没接、帧循环快了 25 倍）。
+#
+# sf32lb56-lcd_n16r12n1 是 ramless LCD，SDK 的 drv_lcd.c 禁止
+# BSP_USING_RAMLESS_LCD 和 BSP_PM_FREQ_SCALING 同时打开；而 BSP_USING_PM
+# 打开后空闲线程会进 standby，模型还没实现 sleep/wake（PC 停在
+# sifli_standby_handler，tick 冻住）。所以这里用 hello_world，并把
+# tick 分支单独打开、不启用 PM 框架：验的是 tick clock 这条链，不是 PM 睡眠。
+# 构建方法见 build-and-verify.md 的 56x tick 双路一节。
+#
+# 观测：从符号表取 rt_tick，墙钟 3 秒前后用 monitor 各读一次。1 kHz 下
+# 差值约 3000；tick clock 接错（HCLK/16 = 15 MHz）或没接（0）都远在带外。
+echo "[13] 真实板子固件（56x tick 双路：HCLK / FREQ_SCALING）"
+TICK56_HCLK=${SIFLI_TICK56_FW_HCLK:-$HOME/build-sifli-fw/tick56-hclk/main.elf}
+TICK56_REF=${SIFLI_TICK56_FW_REFCLK:-$HOME/build-sifli-fw/tick56-refclk/main.elf}
+TICK_NM=${SIFLI_ARM_NM:-arm-none-eabi-nm}
+if ! command -v "$TICK_NM" >/dev/null 2>&1; then
+    skip "找不到 $TICK_NM —— rt_tick 的地址要从符号表里读"
+else
+    for pair in "HCLK:$TICK56_HCLK:0" "FREQ_SCALING:$TICK56_REF:1"; do
+        name=${pair%%:*}
+        rest=${pair#*:}
+        elf=${rest%%:*}
+        want_ref=${rest##*:}
+
+        if [ ! -f "$elf" ]; then
+            skip "$name 固件不存在：$elf（构建方法见 build-and-verify.md）"
+            continue
+        fi
+        addr=$("$TICK_NM" "$elf" 2>/dev/null \
+                   | awk '$3 == "rt_tick" {print $1}')
+        if [ -z "$addr" ]; then
+            fail "$name：符号表里没有 rt_tick"
+            continue
+        fi
+        # hal_delay_us_timer 只在 FREQ_SCALING 且非固定源时定义，用它确认
+        # 这份 ELF 真的编的是那一支，避免两路其实跑同一份配置。
+        if "$TICK_NM" "$elf" 2>/dev/null | grep -q 'hal_delay_us_timer'; then
+            have_ref=1
+        else
+            have_ref=0
+        fi
+        if [ "$want_ref" -ne "$have_ref" ]; then
+            fail "$name：ELF 的 tick 分支和预期不符（FREQ_SCALING=$have_ref）"
+            continue
+        fi
+
+        ser=$(mktemp); mon=$(mktemp); fifo=$(mktemp -u)
+        mkfifo "$fifo"
+        exec 4<>"$fifo"
+        timeout 40 "$BUILD/qemu-system-arm" -M sf32lb56x -display none \
+            -serial "file:$ser" -monitor stdio -kernel "$elf" \
+            < "$fifo" > "$mon" 2>&1 &
+        qpid=$!
+        booted=0
+        for _ in $(seq 1 400); do
+            if grep -q 'msh />' "$ser" 2>/dev/null; then
+                booted=1
+                break
+            fi
+            kill -0 "$qpid" 2>/dev/null || break
+            sleep 0.1
+        done
+        if [ "$booted" -eq 1 ]; then
+            {
+                printf 'stop\nxp /1xw 0x%s\ncont\n' "$addr"
+                sleep 3
+                printf 'stop\nxp /1xw 0x%s\nquit\n' "$addr"
+            } >&4
+        else
+            printf 'quit\n' >&4
+        fi
+        wait "$qpid" 2>/dev/null
+        exec 4>&-
+        rm -f "$fifo"
+
+        if [ "$booted" -ne 1 ]; then
+            fail "$name：串口没到 msh 提示符"
+            sed 's/\x1b\[[0-9;]*m//g' "$ser" | tail -3 | sed 's/^/         /'
+            rm -f "$ser" "$mon"
+            continue
+        fi
+
+        vals=$(sed 's/\x1b\[[0-9;]*m//g' "$mon" \
+                   | grep -oE '^[0-9a-f]{8,}: 0x[0-9a-f]+' \
+                   | awk '{print $2}' | tail -2)
+        rm -f "$ser" "$mon"
+        if [ "$(printf '%s\n' "$vals" | grep -c .)" -ne 2 ]; then
+            fail "$name：读不到两次 rt_tick（${vals:-无}）"
+            continue
+        fi
+        t0=$(printf '%s\n' "$vals" | sed -n 1p)
+        t1=$(printf '%s\n' "$vals" | sed -n 2p)
+        delta=$(( t1 - t0 ))
+        if [ "$delta" -ge 2400 ] && [ "$delta" -le 3600 ]; then
+            pass "$name：3 秒 $delta 拍（约 $((delta / 3)) Hz），tick 路径对"
+        else
+            fail "$name：3 秒只走了 $delta 拍（$t0 -> $t1），期望约 3000"
+        fi
+    done
 fi
 echo
 
