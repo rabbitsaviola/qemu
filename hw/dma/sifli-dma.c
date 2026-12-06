@@ -103,6 +103,11 @@ static void sifli_dma_transfer(SifliDmaState *s, unsigned i)
 {
     SifliDmaChannel *ch = &s->ch[i];
     unsigned size = sifli_dma_item_size(ch->ccr);
+    /*
+     * Outside memory-to-memory mode DIR picks which end is read: 0 reads the
+     * peripheral side (CPAR), 1 reads the memory side (CM0AR). MEM2MEM ignores
+     * DIR and always copies CPAR to CM0AR.
+     */
     bool to_mem = !(ch->ccr & DMA_CCR_DIR) || (ch->ccr & DMA_CCR_MEM2MEM);
     uint64_t src = to_mem ? ch->cpar : ch->cm0ar;
     uint64_t dst = to_mem ? ch->cm0ar : ch->cpar;
@@ -234,6 +239,15 @@ static void sifli_dma_drain_bh(void *opaque)
 static void sifli_dma_run_mem2mem(SifliDmaState *s, unsigned i)
 {
     unsigned pass;
+
+    /*
+     * A channel enabled with a zero count has nothing to move. The LCD's PTC
+     * code loader is enabled in exactly that state and gets its count from
+     * the PTC program later.
+     */
+    if (!s->ch[i].cndtr) {
+        return;
+    }
 
     for (pass = 0; pass < SIFLI_DMA_MAX_DRAIN; pass++) {
         if (!(s->ch[i].ccr & DMA_CCR_EN)) {

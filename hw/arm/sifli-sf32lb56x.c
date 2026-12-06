@@ -40,6 +40,7 @@
 #include "hw/display/sifli-epic.h"
 #include "hw/display/sifli-ezip.h"
 #include "hw/display/sifli-lcdc.h"
+#include "hw/display/sifli-ramless.h"
 #include "hw/dma/sifli-dma.h"
 #include "hw/i2c/sifli-i2c.h"
 #include "hw/misc/armv7m_dwt.h"
@@ -548,12 +549,29 @@ static void sifli_sf32lb56x_init(MachineState *machine)
      */
     {
         DeviceState *lcdc = qdev_new(TYPE_SIFLI_LCDC);
+        DeviceState *ramless;
 
         object_property_add_child(OBJECT(machine), "lcdc", OBJECT(lcdc));
         sysbus_realize_and_unref(SYS_BUS_DEVICE(lcdc), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(lcdc), 0, SF32LB56X_LCDC1_BASE);
         sysbus_connect_irq(SYS_BUS_DEVICE(lcdc), 0,
                            qdev_get_gpio_in(armv7m, SF32LB56X_IRQ_LCDC1));
+
+        /*
+         * 56x RGB panels are ramless: PTC1 refills SRAM line buffers from the
+         * PSRAM framebuffer through EXTDMA, and the HAL completes a draw from
+         * the PTC interrupt. Both blocks belong to that one frame path here.
+         */
+        ramless = qdev_new(TYPE_SIFLI_RAMLESS);
+        object_property_set_link(OBJECT(ramless), "lcdc", OBJECT(lcdc),
+                                 &error_abort);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(ramless), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(ramless), 0, SF32LB56X_PTC1_BASE);
+        sysbus_mmio_map(SYS_BUS_DEVICE(ramless), 1, SF32LB56X_EXTDMA_BASE);
+        sysbus_connect_irq(SYS_BUS_DEVICE(ramless), 0,
+                           qdev_get_gpio_in(armv7m, SF32LB56X_IRQ_PTC1));
+
+        sifli_lcdc_set_size(SIFLI_LCDC(lcdc), 1024, 600);
     }
 
     /*

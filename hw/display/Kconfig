@@ -162,3 +162,7 @@ config SIFLI_LCDC
 
 config SIFLI_LCD_PANEL
     bool
+
+config SIFLI_RAMLESS
+    bool
+    depends on PIXMAN

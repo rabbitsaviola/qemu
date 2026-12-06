@@ -131,6 +131,7 @@ config SIFLI_SF32LB56X
     select SIFLI_EZIP
     select SIFLI_LCDC
     select SIFLI_LCD_PANEL
+    select SIFLI_RAMLESS
     select SIFLI_I2C
     select SIFLI_GPIO
     # The board's I2C slaves -- a touch controller among them -- are -device
