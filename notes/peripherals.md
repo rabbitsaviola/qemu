@@ -121,7 +121,7 @@ while (0 == ((*cr) & HPSYS_RCC_DLL1CR_READY)) { }     /* bf0_hal_rcc.c:1424 */
 | `PMUC.HPSYS_LDO/LPSYS_LDO` | 16 `RDY` | — |
 | `PMUC.HPSYS_SWR/LPSYS_SWR` | 31 `RDY` | — |
 | `PMUC.DBL96_CALR` | 13 `CAL_LOCK` | — |
-| `HPSYS_CFG.IDR` | REVID **必须是 0x03/0x07/0x0f** | `drv_common.c:712` 的 assert |
+| `HPSYS_CFG.IDR` | REVID **必须是 0x03/0x07/0x0f**；SID 必须是 0xc2 | `drv_common.c:712` 的 assert；SDK 字体库 |
 
 ### 2.4 两个"读回特定值"的坑
 
@@ -136,7 +136,8 @@ hxt_cnt = HRCCAL2[31:16];  hrc_cnt = HRCCAL2[15:0];   /* bf0_hal_rcc.c:2439 */
 读 0 则两个计数都是 0，第一轮就 `break` 并返回 `HAL_OK`。
 
 **② `HPSYS_CFG.IDR` 的 REVID 必须是 0x03/0x07/0x0f。** `__HAL_SYSCFG_CHECK_REVID()`
-是个 assert，冷启动必走；读 0 直接挂。
+是个 assert，冷启动必走；读 0 直接挂。同一个寄存器的高字节是 SID，SDK 的字体库
+按 `0xc2` 认定这是 SiFli 芯片，否则 LVGL 的字体初始化直接失败。
 
 ### 2.5 跨寄存器联动：alias 三件套
 
