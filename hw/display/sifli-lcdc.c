@@ -15,6 +15,9 @@
  *   - A write of COMMAND.START finishes the frame there and then: the pixels
  *     are fetched, the shadow framebuffer is updated and IRQ.EOF_STAT is
  *     raised before the write returns. Firmware never sees a partial frame.
+ *     The EPD interface is the exception: its driver starts the next frame
+ *     from the previous EOF callback, so the interrupt is delivered from a
+ *     timer after the HAL call has returned (see sifli_lcdc_finish_frame()).
  *   - IRQ is write-one-to-clear and *not* read-to-clear. The HAL both polls
  *     it bare (bf0_hal_lcdc.c:2026) and clears it by writing back what it
  *     read (:5784), and a read that cleared would spin the poll forever.
@@ -46,6 +49,7 @@
 #include "qemu/bitops.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "qemu/timer.h"
 #include "system/address-spaces.h"
 #include "system/dma.h"
 
@@ -84,8 +88,6 @@
 #define LCDC_LAYER0_FORMAT_Pos  0
 #define LCDC_LAYER0_FORMAT_LEN  3
 #define LCDC_LAYER0_WIDTH_Pos   13
-#define LCDC_LAYER0_WIDTH_LEN   13
-#define LCDC_LAYER0_ACTIVE      BIT(28)
 
 /* LAYER0_TL_POS / LAYER0_BR_POS */
 #define LCDC_LAYER_X_Pos        0
@@ -95,28 +97,105 @@
 /* LAYER0_CONFIG.FORMAT */
 #define LCDC_FORMAT_RGB565      0
 #define LCDC_FORMAT_RGB888      1
+#define LCDC_FORMAT_L8          6
 
 /* LCD_CONF.SPI_LCD_FORMAT, the one output format this model can present. */
 #define LCDC_SPI_LCD_FORMAT_Pos 10
 #define LCDC_SPI_LCD_FORMAT_LEN 2
 #define LCDC_SPI_LCD_FORMAT_RGB565  1
 
+/* LCD_CONF.LCD_INTF_SEL: which interface the controller drives. */
+#define LCDC_INTF_SEL_Pos       2
+#define LCDC_INTF_SEL_LEN       4
+#define LCDC_INTF_DSI_VIDEO     7
+#define LCDC_INTF_EPD_8BIT      8
+
+/*
+ * Geometry the controller is told at init. The DSI video path fills
+ * DPI_IF_CONF4 with the active area; the EPD path fills TCON_IF_CONF3/4 with
+ * the line data length (in 4-pixel units) and the frame data length.
+ */
+#define LCDC_DPI4_VAH_Pos       0
+#define LCDC_DPI4_VAH_LEN       11
+#define LCDC_DPI4_HAW_Pos       16
+#define LCDC_DPI4_HAW_LEN       11
+#define LCDC_TCON3_LDL_Pos      16
+#define LCDC_TCON3_LDL_LEN      16
+#define LCDC_TCON4_FDL_Pos      0
+#define LCDC_TCON4_FDL_LEN      16
+
+/* One EPD frame's worth of virtual time, enough to leave the HAL's lock. */
+#define LCDC_EPD_FRAME_NS       (NANOSECONDS_PER_SECOND / 1000)
+
 /* Upper bound on a layer, so a nonsense register cannot ask for a huge read. */
 #define LCDC_MAX_DIM            4096
 
+/*
+ * The registers whose offset is not common to every series. Values are byte
+ * offsets from the block base, as in the SDK's lcd_if.h; 56x and 58x share
+ * the 52x ones, and 57x moves the interface block down by 0x10 (0x14 for
+ * DPI_CTRL) because it has no room for the extra DPI configuration registers
+ * where 52x put the interface.
+ */
+typedef struct SifliLcdcVariant {
+    uint32_t lcd_conf;
+    uint32_t lcd_if_conf;
+    uint32_t lcd_single;
+    uint32_t lcd_wr;
+    uint32_t lcd_rd;
+    uint32_t spi_if_conf;
+    uint32_t dpi_ctrl;
+    uint32_t dpi_if_conf4;
+    uint32_t tcon_if_conf3;
+    uint32_t tcon_if_conf4;
+    /*
+     * LAYER0_CONFIG's line width is a byte count whose field widened on 57x
+     * to 15 bits, and ACTIVE moved up one bit with it.
+     */
+    unsigned layer_width_len;
+    uint32_t layer_active;
+} SifliLcdcVariant;
+
+static const SifliLcdcVariant lcdc_variant_52x = {
+    .lcd_conf = 0x080,
+    .lcd_if_conf = 0x084,
+    .lcd_single = 0x090,
+    .lcd_wr = 0x094,
+    .lcd_rd = 0x098,
+    .spi_if_conf = 0x09c,
+    .dpi_ctrl = 0x0bc,
+    .dpi_if_conf4 = 0x0b4,
+    .layer_width_len = 13,
+    .layer_active = BIT(28),
+};
+
+static const SifliLcdcVariant lcdc_variant_57x = {
+    .lcd_conf = 0x070,
+    .lcd_if_conf = 0x074,
+    .lcd_single = 0x080,
+    .lcd_wr = 0x084,
+    .lcd_rd = 0x088,
+    .spi_if_conf = 0x08c,
+    .dpi_ctrl = 0x0c0,
+    .dpi_if_conf4 = 0x0b8,
+    .tcon_if_conf3 = 0x110,
+    .tcon_if_conf4 = 0x114,
+    .layer_width_len = 15,
+    .layer_active = BIT(29),
+};
+
 static uint32_t sifli_lcdc_read_reg(SifliLcdcState *s, unsigned idx)
 {
-    switch (idx) {
-    case LCDC_COMMAND:
-    case LCDC_STATUS:
-    case LCDC_LCD_SINGLE:
+    if (idx == LCDC_COMMAND || idx == LCDC_STATUS ||
+        idx == s->variant->lcd_single / 4) {
         /*
          * COMMAND is a strobe and the two status registers report states
          * that never occur here, so all three read back clear. In
          * particular a zero LCD_SINGLE is what WAIT_LCDC_SINGLE_BUSY wants.
          */
         return 0;
-    case LCDC_IRQ: {
+    }
+    if (idx == LCDC_IRQ) {
         uint32_t v = 0;
 
         if (s->eof) {
@@ -133,11 +212,10 @@ static uint32_t sifli_lcdc_read_reg(SifliLcdcState *s, unsigned idx)
         }
         return v;
     }
-    case LCDC_LCD_RD:
+    if (idx == s->variant->lcd_rd / 4) {
         return s->rd_data;
-    default:
-        return s->regs[idx];
     }
+    return s->regs[idx];
 }
 
 static void sifli_lcdc_update_irq(SifliLcdcState *s)
@@ -167,7 +245,7 @@ static unsigned sifli_lcdc_cmd_reg(uint32_t cmd_word)
 
 static void sifli_lcdc_write_cmd(SifliLcdcState *s, uint32_t v)
 {
-    uint32_t wr_len = extract32(s->regs[LCDC_SPI_IF_CONF],
+    uint32_t wr_len = extract32(s->regs[s->variant->spi_if_conf / 4],
                                 LCDC_SPI_WR_LEN_Pos, LCDC_SPI_WR_LEN_LEN);
 
     if (wr_len == 0) {
@@ -193,7 +271,7 @@ static void sifli_lcdc_write_single(SifliLcdcState *s, uint32_t v)
     }
 
     if (v & LCDC_SINGLE_RD_TRIG) {
-        unsigned len = extract32(s->regs[LCDC_SPI_IF_CONF],
+        unsigned len = extract32(s->regs[s->variant->spi_if_conf / 4],
                                  LCDC_SPI_RD_LEN_Pos, LCDC_SPI_RD_LEN_LEN) + 1;
 
         if (!s->panel_dev) {
@@ -289,6 +367,47 @@ static void sifli_lcdc_blit(SifliLcdcState *s, uint32_t src, unsigned format,
     g_free(row);
 }
 
+/*
+ * The EPD interface sends L8, and the driver's L8 buffer packs two 4-bit
+ * grey levels per byte: the old pixel in the high nibble and the new one in
+ * the low nibble. The lookup table the HAL copies to base + 0x400 is not a
+ * palette but the panel's waveform data, which this model does not run; the
+ * console shows the new grey level so the frame is visible at all.
+ */
+static void sifli_lcdc_blit_epd_gray(SifliLcdcState *s, uint32_t src,
+                                     unsigned x0, unsigned y0,
+                                     unsigned x1, unsigned y1, uint32_t stride)
+{
+    unsigned dw = x1 - x0 + 1;
+    uint8_t *row = g_malloc(dw);
+    unsigned x, y;
+
+    for (y = y0; y <= y1; y++) {
+        hwaddr off = (hwaddr)(y - y0) * stride;
+
+        if (dma_memory_read(&address_space_memory, src + off, row, dw,
+                            MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "%s: cannot read %u bytes of layer data at 0x%"
+                          HWADDR_PRIx "\n", TYPE_SIFLI_LCDC, dw, src + off);
+            break;
+        }
+
+        if (y >= s->fb_height) {
+            continue;
+        }
+
+        for (x = x0; x <= x1 && x < s->fb_width; x++) {
+            unsigned gray = (row[x - x0] & 0xf) * 17;
+
+            s->fb[y * s->fb_width + x] =
+                ((gray >> 3) << 11) | ((gray >> 2) << 5) | (gray >> 3);
+        }
+    }
+
+    g_free(row);
+}
+
 static void sifli_lcdc_gfx_update(void *opaque);
 
 static void sifli_lcdc_resize(SifliLcdcState *s, uint32_t w, uint32_t h)
@@ -310,13 +429,48 @@ static void sifli_lcdc_resize(SifliLcdcState *s, uint32_t w, uint32_t h)
     }
 }
 
+static unsigned sifli_lcdc_intf(SifliLcdcState *s)
+{
+    return extract32(s->regs[s->variant->lcd_conf / 4],
+                     LCDC_INTF_SEL_Pos, LCDC_INTF_SEL_LEN);
+}
+
+static void sifli_lcdc_epd_eof(void *opaque)
+{
+    SifliLcdcState *s = opaque;
+
+    s->eof = true;
+    sifli_lcdc_update_irq(s);
+    sifli_lcdc_gfx_update(s);
+}
+
+/*
+ * The EPD driver chains one frame per EOF interrupt from the previous
+ * frame's callback. Delivering that interrupt from inside COMMAND.START
+ * would re-enter the HAL while it still holds its lock, so this interface
+ * gets its EOF one timer tick later; every other interface completes the
+ * frame inside the write.
+ */
+static void sifli_lcdc_finish_frame(SifliLcdcState *s)
+{
+    if (sifli_lcdc_intf(s) == LCDC_INTF_EPD_8BIT) {
+        timer_mod(s->eof_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + LCDC_EPD_FRAME_NS);
+        return;
+    }
+
+    s->eof = true;
+    sifli_lcdc_update_irq(s);
+    sifli_lcdc_gfx_update(s);
+}
+
 static void sifli_lcdc_send_frame(SifliLcdcState *s)
 {
     uint32_t cfg = s->regs[LCDC_LAYER0_CONFIG];
     unsigned format = extract32(cfg, LCDC_LAYER0_FORMAT_Pos,
                                 LCDC_LAYER0_FORMAT_LEN);
     uint32_t stride = extract32(cfg, LCDC_LAYER0_WIDTH_Pos,
-                                LCDC_LAYER0_WIDTH_LEN);
+                                s->variant->layer_width_len);
     uint32_t src = s->regs[LCDC_LAYER0_SRC];
     unsigned x0 = extract32(s->regs[LCDC_LAYER0_TL_POS], LCDC_LAYER_X_Pos,
                             LCDC_LAYER_XY_LEN);
@@ -326,9 +480,58 @@ static void sifli_lcdc_send_frame(SifliLcdcState *s)
                             LCDC_LAYER_XY_LEN);
     unsigned y1 = extract32(s->regs[LCDC_LAYER0_BR_POS], LCDC_LAYER_Y_Pos,
                             LCDC_LAYER_XY_LEN);
+    unsigned intf = sifli_lcdc_intf(s);
     unsigned bytes_per_pixel;
 
-    if (!(cfg & LCDC_LAYER0_ACTIVE)) {
+    if (intf == LCDC_INTF_EPD_8BIT) {
+        /*
+         * The EPD driver sends 4-bit grey through an L8 layer; the panel
+         * waveform turns that into a picture, which this model does not have.
+         * Drawing the new grey nibble shows the same image on the console,
+         * and the frame cadence is what firmware actually waits on.
+         */
+        unsigned w, h;
+
+        if (!s->variant->tcon_if_conf3 || !s->variant->tcon_if_conf4) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "%s: the EPD interface has no TCON registers on "
+                          "this variant\n", TYPE_SIFLI_LCDC);
+            goto done;
+        }
+        w = extract32(s->regs[s->variant->tcon_if_conf3 / 4],
+                      LCDC_TCON3_LDL_Pos, LCDC_TCON3_LDL_LEN) << 2;
+        h = extract32(s->regs[s->variant->tcon_if_conf4 / 4],
+                      LCDC_TCON4_FDL_Pos, LCDC_TCON4_FDL_LEN);
+
+        if (!w) {
+            w = x1 + 1;
+        }
+        if (!h) {
+            h = y1 + 1;
+        }
+        if (w > LCDC_MAX_DIM || h > LCDC_MAX_DIM) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "%s: EPD geometry %ux%u is not usable\n",
+                          TYPE_SIFLI_LCDC, w, h);
+            goto done;
+        }
+        if (w && h) {
+            sifli_lcdc_resize(s, w, h);
+        }
+
+        if ((cfg & s->variant->layer_active) && format == LCDC_FORMAT_L8 &&
+            x1 >= x0 && y1 >= y0 && x1 < LCDC_MAX_DIM && y1 < LCDC_MAX_DIM) {
+            if (stride == 0) {
+                stride = x1 - x0 + 1;
+            }
+            if (s->fb) {
+                sifli_lcdc_blit_epd_gray(s, src, x0, y0, x1, y1, stride);
+            }
+        }
+        goto done;
+    }
+
+    if (!(cfg & s->variant->layer_active)) {
         /* Layer switched off: nothing to fetch, but the frame still ends. */
         goto done;
     }
@@ -347,7 +550,9 @@ static void sifli_lcdc_send_frame(SifliLcdcState *s)
         goto done;
     }
 
-    if (extract32(s->regs[LCDC_LCD_CONF], LCDC_SPI_LCD_FORMAT_Pos,
+    if (intf != LCDC_INTF_DSI_VIDEO &&
+        extract32(s->regs[s->variant->lcd_conf / 4],
+                  LCDC_SPI_LCD_FORMAT_Pos,
                   LCDC_SPI_LCD_FORMAT_LEN) != LCDC_SPI_LCD_FORMAT_RGB565) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "%s: panel output format is not RGB565; the drawn "
@@ -360,13 +565,28 @@ static void sifli_lcdc_send_frame(SifliLcdcState *s)
     }
 
     if (!s->panel_dev) {
-        /*
-         * Without a panel there is nothing to say how big the screen is, so
-         * grow to fit whatever has been drawn. The guest error above has
-         * already pointed at the missing -device.
-         */
-        sifli_lcdc_resize(s, MAX(s->fb_width, x1 + 1),
-                          MAX(s->fb_height, y1 + 1));
+        if (intf == LCDC_INTF_DSI_VIDEO) {
+            /*
+             * A DSI video panel is told its active area at init, through
+             * DPI_IF_CONF4. There is no separate panel device to ask.
+             */
+            unsigned w = extract32(s->regs[s->variant->dpi_if_conf4 / 4],
+                                   LCDC_DPI4_HAW_Pos, LCDC_DPI4_HAW_LEN);
+            unsigned h = extract32(s->regs[s->variant->dpi_if_conf4 / 4],
+                                   LCDC_DPI4_VAH_Pos, LCDC_DPI4_VAH_LEN);
+
+            if (w && h) {
+                sifli_lcdc_resize(s, w, h);
+            }
+        } else {
+            /*
+             * Without a panel there is nothing to say how big the screen is,
+             * so grow to fit whatever has been drawn. The guest error above
+             * has already pointed at the missing -device.
+             */
+            sifli_lcdc_resize(s, MAX(s->fb_width, x1 + 1),
+                              MAX(s->fb_height, y1 + 1));
+        }
     }
 
     if (s->fb) {
@@ -374,26 +594,25 @@ static void sifli_lcdc_send_frame(SifliLcdcState *s)
     }
 
 done:
-    s->eof = true;
-    sifli_lcdc_update_irq(s);
-    sifli_lcdc_gfx_update(s);
+    sifli_lcdc_finish_frame(s);
 }
 
 static void sifli_lcdc_write_reg(SifliLcdcState *s, unsigned idx,
                                  uint32_t v, uint32_t field)
 {
-    switch (idx) {
-    case LCDC_COMMAND:
+    if (idx == LCDC_COMMAND) {
         if (v & LCDC_COMMAND_RESET) {
             s->eof = false;
             s->dpil = false;
+            timer_del(s->eof_timer);
             sifli_lcdc_update_irq(s);
         }
         if (v & LCDC_COMMAND_START) {
             sifli_lcdc_send_frame(s);
         }
         return;
-    case LCDC_DPI_CTRL:
+    }
+    if (idx == s->variant->dpi_ctrl / 4) {
         s->regs[idx] = (s->regs[idx] & ~field) | (v & field);
         if (v & field & LCDC_DPI_EN) {
             /*
@@ -406,7 +625,8 @@ static void sifli_lcdc_write_reg(SifliLcdcState *s, unsigned idx,
             sifli_lcdc_update_irq(s);
         }
         return;
-    case LCDC_IRQ:
+    }
+    if (idx == LCDC_IRQ) {
         /*
          * Write one to clear. Either view of the EOF event clears the one
          * event behind it: the HAL clears through EOF_STAT, the synchronous
@@ -420,21 +640,25 @@ static void sifli_lcdc_write_reg(SifliLcdcState *s, unsigned idx,
         }
         sifli_lcdc_update_irq(s);
         return;
-    case LCDC_STATUS:
+    }
+    if (idx == LCDC_STATUS) {
         /* Read-only. */
         return;
-    case LCDC_LCD_SINGLE:
+    }
+    if (idx == s->variant->lcd_single / 4) {
         /*
          * The trigger bits are write-only strobes; the busy bit is status and
          * is not stored, so a write here leaves nothing behind to read back.
          */
         sifli_lcdc_write_single(s, v & field);
         return;
-    case LCDC_LCD_WR:
+    }
+    if (idx == s->variant->lcd_wr / 4) {
         sifli_lcdc_write_cmd(s, v & field);
         return;
-    case LCDC_SPI_IF_CONF: {
-        uint32_t old = s->regs[LCDC_SPI_IF_CONF];
+    }
+    if (idx == s->variant->spi_if_conf / 4) {
+        uint32_t old = s->regs[idx];
         uint32_t new = (old & ~field) | (v & field);
 
         /*
@@ -445,17 +669,16 @@ static void sifli_lcdc_write_reg(SifliLcdcState *s, unsigned idx,
         if ((old & LCDC_SPI_CS_AUTO_DIS) && !(new & LCDC_SPI_CS_AUTO_DIS)) {
             s->cmd_acc = 0;
         }
-        s->regs[LCDC_SPI_IF_CONF] = new;
+        s->regs[idx] = new;
         return;
     }
-    case LCDC_SETTING:
+    if (idx == LCDC_SETTING) {
         s->regs[LCDC_SETTING] = (s->regs[LCDC_SETTING] & ~field) | (v & field);
         sifli_lcdc_update_irq(s);
         return;
-    default:
-        s->regs[idx] = (s->regs[idx] & ~field) | (v & field);
-        return;
     }
+
+    s->regs[idx] = (s->regs[idx] & ~field) | (v & field);
 }
 
 /*
@@ -554,11 +777,11 @@ void sifli_lcdc_render_layer(SifliLcdcState *s, uint32_t src)
     unsigned format = extract32(cfg, LCDC_LAYER0_FORMAT_Pos,
                                 LCDC_LAYER0_FORMAT_LEN);
     uint32_t stride = extract32(cfg, LCDC_LAYER0_WIDTH_Pos,
-                                LCDC_LAYER0_WIDTH_LEN);
+                                s->variant->layer_width_len);
     unsigned bytes_per_pixel;
 
     if (!s->fb || !s->fb_width || !s->fb_height ||
-        !(cfg & LCDC_LAYER0_ACTIVE)) {
+        !(cfg & s->variant->layer_active)) {
         return;
     }
     if (format != LCDC_FORMAT_RGB565 && format != LCDC_FORMAT_RGB888) {
@@ -608,6 +831,7 @@ static void sifli_lcdc_reset(DeviceState *dev)
     s->eof = false;
     s->dpil = false;
     s->warned_no_panel = false;
+    timer_del(s->eof_timer);
 
     if (s->fb) {
         memset(s->fb, 0, s->fb_size);
@@ -619,6 +843,12 @@ static void sifli_lcdc_init(Object *obj)
 {
     SifliLcdcState *s = SIFLI_LCDC(obj);
 
+    /*
+     * A default for a hand-written "-device sifli-lcdc": 52x and 56x rely on
+     * it, while 57x and 58x name their layout explicitly.
+     */
+    s->variant_name = g_strdup("52x");
+
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
 
     memory_region_init_io(&s->mmio, obj, &sifli_lcdc_ops, s,
@@ -627,11 +857,31 @@ static void sifli_lcdc_init(Object *obj)
 
     /* The panel attaches here; a bare -device sifli-lcd-panel finds it. */
     s->qspi = qbus_new(TYPE_SIFLI_QSPI_BUS, DEVICE(obj), "qspi");
+
+    s->eof_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sifli_lcdc_epd_eof, s);
+}
+
+static void sifli_lcdc_finalize(Object *obj)
+{
+    SifliLcdcState *s = SIFLI_LCDC(obj);
+
+    timer_free(s->eof_timer);
 }
 
 static void sifli_lcdc_realize(DeviceState *dev, Error **errp)
 {
     SifliLcdcState *s = SIFLI_LCDC(dev);
+
+    if (!strcmp(s->variant_name, "52x") || !strcmp(s->variant_name, "56x") ||
+        !strcmp(s->variant_name, "58x")) {
+        s->variant = &lcdc_variant_52x;
+    } else if (!strcmp(s->variant_name, "57x")) {
+        s->variant = &lcdc_variant_57x;
+    } else {
+        error_setg(errp, "%s: unknown variant '%s', expected 52x, 56x, 57x "
+                   "or 58x", TYPE_SIFLI_LCDC, s->variant_name);
+        return;
+    }
 
     /*
      * The console comes up empty and is sized by the panel when it arrives:
@@ -641,12 +891,22 @@ static void sifli_lcdc_realize(DeviceState *dev, Error **errp)
     s->con = graphic_console_init(dev, 0, &sifli_lcdc_gfx_ops, s);
 }
 
+static const Property sifli_lcdc_properties[] = {
+    /*
+     * Which series this is. 52x, 56x and 58x share the register map; 57x
+     * moved the interface block and DPI_CTRL, and reading the 52x offsets on
+     * it would leave the command path dead.
+     */
+    DEFINE_PROP_STRING("variant", SifliLcdcState, variant_name),
+};
+
 static void sifli_lcdc_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     device_class_set_legacy_reset(dc, sifli_lcdc_reset);
     dc->realize = sifli_lcdc_realize;
+    device_class_set_props(dc, sifli_lcdc_properties);
 }
 
 static const TypeInfo sifli_lcdc_info = {
@@ -654,6 +914,7 @@ static const TypeInfo sifli_lcdc_info = {
     .parent        = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(SifliLcdcState),
     .instance_init = sifli_lcdc_init,
+    .instance_finalize = sifli_lcdc_finalize,
     .class_init    = sifli_lcdc_class_init,
 };
 

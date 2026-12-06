@@ -1,10 +1,12 @@
 /*
- * SiFli SF32LB52x / SF32LB56x LCD controller (LCDC)
+ * SiFli SF32LB52x / 56x / 57x / 58x LCD controller (LCDC)
  *
- * Register map from the SiFli SDK's drivers/cmsis/sf32lb52x/lcd_if.h
+ * Register map from the SiFli SDK's drivers/cmsis/sf32lb<series>/lcd_if.h
  * (LCD_IF_TypeDef is a flat array of uint32_t, so an offset divided by four
- * is the register's index). The DPI bits and the layer layout are the same on
- * 56x; see hw/display/sifli-ramless.h for the PTC side of its ramless path.
+ * is the register's index). 56x and 58x keep the 52x offsets; 57x moves the
+ * interface block below LCD_CONF down by 0x10 and its DPI control by four, so
+ * the model takes those offsets from a per-series variant. See
+ * hw/display/sifli-ramless.h for the PTC side of the 56x/58x ramless path.
  *
  * The controller is an AHB bus master: it fetches the layer's pixels out of
  * guest memory itself, so nothing on this path goes through the SiFli DMA
@@ -20,6 +22,7 @@
 #define HW_DISPLAY_SIFLI_LCDC_H
 
 #include "hw/sysbus.h"
+#include "qemu/timer.h"
 #include "qom/object.h"
 #include "ui/console.h"
 
@@ -27,15 +30,17 @@
 OBJECT_DECLARE_SIMPLE_TYPE(SifliLcdcState, SIFLI_LCDC)
 
 /*
- * The controller's register window. Round up past PERF_CNT (0x124): the SDK's
- * register.h gives LCDC1 a 4K page, and nothing else in it answers.
+ * The controller's register window. Round up past the largest series' block
+ * (57x's last register is at 0x15C): the SDK's register.h gives LCDC1 a 4K
+ * page, and nothing else in it answers.
  */
 #define SIFLI_LCDC_MMIO_SIZE    0x1000
 
 /*
- * Registers the model gives behaviour to. The ones in between (the layer 1
- * block, the JDI/DPI interfaces, the decompression configuration) are only
- * stored and read back.
+ * Registers the model reaches by a fixed index. The layer 1 block and the
+ * decompression configuration are only stored and read back; the interface
+ * registers have behaviour but per-series offsets, so they live in the
+ * variant table instead.
  */
 enum {
     LCDC_COMMAND        = 0x000 / 4,
@@ -51,20 +56,25 @@ enum {
     LCDC_LAYER0_FILTER  = 0x028 / 4,
     LCDC_LAYER0_SRC     = 0x02c / 4,
     LCDC_LAYER0_FILL    = 0x030 / 4,
-    LCDC_LCD_CONF       = 0x080 / 4,
-    LCDC_LCD_IF_CONF    = 0x084 / 4,
-    LCDC_LCD_MEM        = 0x088 / 4,
-    LCDC_LCD_O_WIDTH    = 0x08c / 4,
-    LCDC_LCD_SINGLE     = 0x090 / 4,
-    LCDC_LCD_WR         = 0x094 / 4,
-    LCDC_LCD_RD         = 0x098 / 4,
-    LCDC_SPI_IF_CONF    = 0x09c / 4,
-    LCDC_TE_CONF        = 0x0a0 / 4,
-    LCDC_DPI_CTRL       = 0x0bc / 4,
+
+    /*
+     * The interface block from LCD_CONF down, and DPI_CTRL, are absent on
+     * purpose: 57x moves them, so only the variant table in
+     * hw/display/sifli-lcdc.c may name their offsets.
+     */
     LCDC_CANVAS_STAT0   = 0x110 / 4,
     LCDC_PERF_CNT       = 0x124 / 4,
-    LCDC_NREGS          = 0x124 / 4 + 1,
+
+    /*
+     * 57x's block is longer than the 52x/56x/58x one and its interface
+     * registers sit lower; the variant table in hw/display/sifli-lcdc.c
+     * carries the offsets. The array is sized for the largest block.
+     */
+    LCDC_NREGS          = 0x200 / 4,
 };
+
+/* Per-series offsets of the registers whose position is not common. */
+struct SifliLcdcVariant;
 
 struct SifliLcdcState {
     SysBusDevice parent_obj;
@@ -74,6 +84,10 @@ struct SifliLcdcState {
     QemuConsole *con;
 
     uint32_t regs[LCDC_NREGS];
+
+    /* Resolved from the "variant" property at realize. */
+    const struct SifliLcdcVariant *variant;
+    char *variant_name;
 
     /*
      * Command path -- LCD_WR + LCD_SINGLE, the controller talking to the
@@ -99,6 +113,15 @@ struct SifliLcdcState {
     bool eof;
     bool dpil;
     bool warned_no_panel;
+
+    /*
+     * The EPD interface cannot complete inside the COMMAND write: its driver
+     * sends one frame per EOF interrupt from inside the previous frame's
+     * callback, and a synchronous interrupt would re-enter the HAL while it
+     * still holds the LCDC lock. The event is therefore delivered from this
+     * timer instead; every other interface completes immediately.
+     */
+    QEMUTimer *eof_timer;
 };
 
 /*

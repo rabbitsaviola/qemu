@@ -152,6 +152,46 @@ static const EpicLayer epic_layers_56x[] = {
       SIFLI_EPIC_VL_ROT_M_CFG1, SIFLI_EPIC_VL_SCALE_INIT_CFG1 },
 };
 
+/*
+ * 57x has the same four layers, but L2 is the colour-matrix layer: its block
+ * holds L2_MAT_A0..C2 instead of EXTENTS/ROT/SCALE, so it has no transform
+ * registers in the sense this model implements. Treating it as a plain
+ * rectangle is the honest subset -- a matrix-transformed L2 is drawn without
+ * its matrix rather than with a guessed one.
+ */
+static const EpicLayer epic_layers_57x[] = {
+    { "L0", 1, SIFLI_EPIC_L0_CFG, SIFLI_EPIC_L0_TL_POS, SIFLI_EPIC_L0_BR_POS,
+      SIFLI_EPIC_L0_SRC, SIFLI_EPIC_L0_FILL, SIFLI_EPIC_L0_FILTER,
+      EPIC_MASK_CFG_L0_EN, SIFLI_EPIC_L0_MISC_CFG, false, 0, 0 },
+    { "L1", 2, SIFLI_EPIC_L1_CFG, SIFLI_EPIC_L1_TL_POS, SIFLI_EPIC_L1_BR_POS,
+      SIFLI_EPIC_L1_SRC, SIFLI_EPIC_L1_FILL, SIFLI_EPIC_L1_FILTER,
+      EPIC_MASK_CFG_L1_EN, SIFLI_EPIC_L1_MISC_CFG, false, 0, 0 },
+    { "L2", 3, SIFLI_EPIC_L2_CFG, SIFLI_EPIC_L2_TL_POS, SIFLI_EPIC_L2_BR_POS,
+      SIFLI_EPIC57_L2_SRC, SIFLI_EPIC57_L2_FILL, SIFLI_EPIC57_L2_FILTER,
+      EPIC_MASK_CFG_L2_EN, SIFLI_EPIC57_L2_MISC_CFG, false, 0, 0 },
+    { "VL", 0, SIFLI_EPIC_VL_CFG, SIFLI_EPIC_VL_TL_POS, SIFLI_EPIC_VL_BR_POS,
+      SIFLI_EPIC_VL_SRC, SIFLI_EPIC_VL_FILL, SIFLI_EPIC_VL_FILTER,
+      EPIC_MASK_CFG_VL_EN, SIFLI_EPIC_VL_MISC_CFG, true,
+      SIFLI_EPIC57_VL_ROT_M_CFG1, SIFLI_EPIC57_VL_SCALE_INIT_CFG1 },
+};
+
+static const EpicLayer epic_layers_58x[] = {
+    { "L0", 1, SIFLI_EPIC_L0_CFG, SIFLI_EPIC_L0_TL_POS, SIFLI_EPIC_L0_BR_POS,
+      SIFLI_EPIC_L0_SRC, SIFLI_EPIC_L0_FILL, SIFLI_EPIC_L0_FILTER,
+      EPIC_MASK_CFG_L0_EN, SIFLI_EPIC_L0_MISC_CFG, false, 0, 0 },
+    { "L1", 2, SIFLI_EPIC_L1_CFG, SIFLI_EPIC_L1_TL_POS, SIFLI_EPIC_L1_BR_POS,
+      SIFLI_EPIC_L1_SRC, SIFLI_EPIC_L1_FILL, SIFLI_EPIC_L1_FILTER,
+      EPIC_MASK_CFG_L1_EN, SIFLI_EPIC_L1_MISC_CFG, false, 0, 0 },
+    { "L2", 3, SIFLI_EPIC_L2_CFG, SIFLI_EPIC_L2_TL_POS, SIFLI_EPIC_L2_BR_POS,
+      SIFLI_EPIC_L2_SRC, SIFLI_EPIC_L2_FILL, SIFLI_EPIC_L2_FILTER,
+      EPIC_MASK_CFG_L2_EN, SIFLI_EPIC_L2_MISC_CFG, true,
+      SIFLI_EPIC58_L2_ROT_M_CFG1, SIFLI_EPIC58_L2_SCALE_INIT_CFG1 },
+    { "VL", 0, SIFLI_EPIC_VL_CFG, SIFLI_EPIC_VL_TL_POS, SIFLI_EPIC_VL_BR_POS,
+      SIFLI_EPIC_VL_SRC, SIFLI_EPIC_VL_FILL, SIFLI_EPIC_VL_FILTER,
+      EPIC_MASK_CFG_VL_EN, SIFLI_EPIC_VL_MISC_CFG, true,
+      SIFLI_EPIC58_VL_ROT_M_CFG1, SIFLI_EPIC58_VL_SCALE_INIT_CFG1 },
+};
+
 typedef struct EpicPixel {
     uint8_t r, g, b, a;
 } EpicPixel;
@@ -174,18 +214,57 @@ typedef struct EpicLayerCfg {
 } EpicLayerCfg;
 
 /*
- * One series' EPIC: how it reads a layer's configuration, and which layers it
- * has. The machine picks one by name, because the same binary carries both.
+ * The registers outside the layer blocks: the job, the canvas, the mask and
+ * the AHB interface. They sit at the same offsets on 52x and 56x, move on
+ * both newer series, and one of them (COENG_CFG) does not exist on 58x at
+ * all -- hence a table rather than constants.
+ */
+typedef struct EpicGlobals {
+    unsigned command, status, eof_irq, setting;
+    unsigned canvas_tl, canvas_br, canvas_bg;
+    unsigned mask_cfg, mask_tl, mask_br, mask_src;
+    unsigned coeng_cfg;         /* 0: this series has no co-engine */
+    unsigned ahb_ctrl, ahb_mem, ahb_stride;
+} EpicGlobals;
+
+/*
+ * Field widths the transform and mask units use. They are per-variant for the
+ * same reason: 57x widened most of them by three bits, and 57x also moved
+ * DEG_FORCE out of MISC_CFG into VL_ROT.
+ */
+typedef struct EpicGeometry {
+    uint32_t coord_msk;         /* TL/BR coordinate field, both axes */
+    uint32_t extents_msk;       /* EXTENTS max line/col */
+    uint32_t pitch_msk;         /* SCALE_RATIO_H/V */
+    uint32_t init_msk;          /* SCALE_INIT_CFG1/2 */
+    uint32_t pivot_msk;         /* ROT_M_CFG2 pivot, both axes */
+    unsigned pivot_sign_bit;
+    uint32_t xtl_msk;           /* ROT_M_CFG3 source TL, both axes */
+    unsigned xtl_sign_bit;
+    uint32_t o_format_msk;      /* AHB_CTRL.O_FORMAT */
+    uint32_t mask_width_msk;
+    unsigned mask_width_pos;
+    uint32_t mask_active;
+    uint32_t deg_force_rot;     /* DEG_FORCE in VL_ROT, or 0 */
+    uint32_t deg_force_misc;    /* DEG_FORCE in MISC_CFG, or 0 */
+} EpicGeometry;
+
+/*
+ * One series' EPIC: how it reads a layer's configuration, which layers it
+ * has, and where the rest of its registers live. The machine picks one by
+ * name, because the same binary carries every series.
  *
- * The two decodes are written out rather than driven from a bitfield table.
- * There are twelve numbers between them; a table would be a dozen indices
- * serving a dozen lines, and these can be read against the SDK's own headers
- * -- where the fields are named the same way -- at a glance.
+ * The decodes are written out rather than driven from a bitfield table. There
+ * are a dozen numbers in each; a table would be a dozen indices serving a
+ * dozen lines, and these can be read against the SDK's own headers -- where
+ * the fields are named the same way -- at a glance.
  */
 typedef struct SifliEpicVariant {
     void (*decode)(uint32_t cfg, uint32_t misc, EpicLayerCfg *out);
     const EpicLayer *layers;
     unsigned num_layers;
+    const EpicGlobals *globals;
+    const EpicGeometry *geom;
 } SifliEpicVariant;
 
 /* ------------------------------------------------------------------ */
@@ -391,26 +470,28 @@ static bool epic_guest_write(uint32_t addr, const void *buf, size_t len)
 static unsigned epic_mask_alpha(SifliEpicState *s, const EpicLayer *l,
                                 unsigned x, unsigned y, unsigned alpha)
 {
-    uint32_t cfg = s->reg[SIFLI_EPIC_MASK_CFG / 4];
+    const EpicGlobals *glob = s->variant->globals;
+    const EpicGeometry *g = s->variant->geom;
+    uint32_t cfg = s->reg[glob->mask_cfg / 4];
     uint32_t tl, br, width, src;
     unsigned x0, y0, mx;
     uint8_t mask;
 
-    if (!(cfg & EPIC_MASK_CFG_ACTIVE) || !(cfg & l->mask_en)) {
+    if (!(cfg & g->mask_active) || !(cfg & l->mask_en)) {
         return alpha;
     }
 
-    tl = s->reg[SIFLI_EPIC_MASK_TL_POS / 4];
-    br = s->reg[SIFLI_EPIC_MASK_BR_POS / 4];
-    x0 = tl & EPIC_CANVAS_X_Msk;
-    y0 = (tl & EPIC_CANVAS_Y_Msk) >> EPIC_CANVAS_Y_Pos;
-    if (x < x0 || y < y0 || x > (br & EPIC_CANVAS_X_Msk) ||
-        y > ((br & EPIC_CANVAS_Y_Msk) >> EPIC_CANVAS_Y_Pos)) {
+    tl = s->reg[glob->mask_tl / 4];
+    br = s->reg[glob->mask_br / 4];
+    x0 = tl & g->coord_msk;
+    y0 = (tl & (g->coord_msk << 16)) >> EPIC_CANVAS_Y_Pos;
+    if (x < x0 || y < y0 || x > (br & g->coord_msk) ||
+        y > ((br & (g->coord_msk << 16)) >> EPIC_CANVAS_Y_Pos)) {
         return 0;
     }
 
-    width = (cfg & EPIC_MASK_CFG_WIDTH_Msk) >> EPIC_MASK_CFG_WIDTH_Pos;
-    src = s->reg[SIFLI_EPIC_MASK_SRC / 4];
+    width = (cfg & g->mask_width_msk) >> g->mask_width_pos;
+    src = s->reg[glob->mask_src / 4];
     mx = x - x0;
     if (!epic_guest_read(src + (uint64_t)(y - y0) * width +
                          ((cfg & EPIC_MASK_CFG_A4) ? mx / 2 : mx),
@@ -436,16 +517,19 @@ static unsigned epic_mask_alpha(SifliEpicState *s, const EpicLayer *l,
  */
 static void epic_update_irq(SifliEpicState *s)
 {
-    bool armed = (s->reg[SIFLI_EPIC_SETTING / 4] & EPIC_SETTING_EOF_IRQ_MASK) &&
-                 (s->reg[SIFLI_EPIC_EOF_IRQ / 4] & EPIC_EOF_IRQ_STATUS);
+    const EpicGlobals *g = s->variant->globals;
+    bool armed = (s->reg[g->setting / 4] & EPIC_SETTING_EOF_IRQ_MASK) &&
+                 (s->reg[g->eof_irq / 4] & EPIC_EOF_IRQ_STATUS);
 
     qemu_set_irq(s->irq, armed);
 }
 
 static void epic_finish(SifliEpicState *s)
 {
-    s->reg[SIFLI_EPIC_STATUS / 4] = 0;
-    s->reg[SIFLI_EPIC_EOF_IRQ / 4] |= EPIC_EOF_IRQ_STATUS;
+    const EpicGlobals *g = s->variant->globals;
+
+    s->reg[g->status / 4] = 0;
+    s->reg[g->eof_irq / 4] |= EPIC_EOF_IRQ_STATUS;
     epic_update_irq(s);
 }
 
@@ -557,16 +641,17 @@ static void epic_draw_coeng_ezip(SifliEpicState *s, const EpicLayer *l,
 /* ------------------------------------------------------------------ */
 
 /*
- * Sign-extend one of the 11-bit fields of ROT_M_CFG2/3. They are signed on
- * 52x; the HAL only had to fit them in an unsigned field on 55x
+ * Sign-extend one of the signed fields of ROT_M_CFG2/3. They are eleven bits
+ * on 52x/56x/58x and fourteen on 57x; the width comes from the variant. The
+ * HAL only had to fit them in an unsigned field on 55x
  * (bf0_hal_epic.c:3193).
  */
-static int32_t epic_vl_signed(uint32_t reg, uint32_t msk, unsigned pos)
+static int32_t epic_vl_signed(uint32_t reg, uint32_t msk, unsigned pos,
+                              unsigned sign_bit)
 {
     int32_t v = (reg & msk) >> pos;
 
-    return (v & (1 << EPIC_VL_ROT_M_SIGN_BIT)) ?
-           v - (1 << (EPIC_VL_ROT_M_SIGN_BIT + 1)) : v;
+    return (v & (1 << sign_bit)) ? v - (1 << (sign_bit + 1)) : v;
 }
 
 /*
@@ -581,13 +666,14 @@ static int32_t epic_vl_signed(uint32_t reg, uint32_t msk, unsigned pos)
  * it divides before writing, bumping an exact 0/90/180/270 by one so that the
  * quadrant is defined (bf0_hal_epic.c:2551).
  */
-static void epic_vl_sin_cos(uint32_t rot, uint32_t misc,
+static void epic_vl_sin_cos(SifliEpicState *s, uint32_t rot, uint32_t misc,
                             int32_t *sin_q16, int32_t *cos_q16)
 {
+    const EpicGeometry *g = s->variant->geom;
     unsigned deg = (rot & EPIC_VL_ROT_DEG_Msk) >> EPIC_VL_ROT_DEG_Pos;
-    int32_t s, c;
+    int32_t sv, cv;
 
-    if (!(misc & EPIC_VL_MISC_CFG_DEG_FORCE)) {
+    if (!(rot & g->deg_force_rot) && !(misc & g->deg_force_misc)) {
         const double rad = deg * 0.017453292519943295;
 
         *sin_q16 = lround(sin(rad) * 65536.0);
@@ -595,22 +681,22 @@ static void epic_vl_sin_cos(uint32_t rot, uint32_t misc,
         return;
     }
 
-    s = ((misc & EPIC_VL_MISC_CFG_SIN_FORCE_VALUE_Msk) >>
-         EPIC_VL_MISC_CFG_SIN_FORCE_VALUE_Pos) <<
+    sv = ((misc & EPIC_VL_MISC_CFG_SIN_FORCE_VALUE_Msk) >>
+          EPIC_VL_MISC_CFG_SIN_FORCE_VALUE_Pos) <<
         (16 - EPIC_VL_SIN_COS_FRAC_BIT);
-    c = ((misc & EPIC_VL_MISC_CFG_COS_FORCE_VALUE_Msk) >>
-         EPIC_VL_MISC_CFG_COS_FORCE_VALUE_Pos) <<
+    cv = ((misc & EPIC_VL_MISC_CFG_COS_FORCE_VALUE_Msk) >>
+          EPIC_VL_MISC_CFG_COS_FORCE_VALUE_Pos) <<
         (16 - EPIC_VL_SIN_COS_FRAC_BIT);
 
     /* The registers hold |sin| and |cos|; ROT_DEG says which quadrant. */
     if (deg >= 180) {
-        s = -s;
+        sv = -sv;
     }
     if (deg >= 90 && deg < 270) {
-        c = -c;
+        cv = -cv;
     }
-    *sin_q16 = s;
-    *cos_q16 = c;
+    *sin_q16 = sv;
+    *cos_q16 = cv;
 }
 
 /*
@@ -618,21 +704,23 @@ static void epic_vl_sin_cos(uint32_t rot, uint32_t misc,
  * of these set the layer is a plain rectangle copy and takes the byte-for-byte
  * path above, which is what keeps an untransformed job identical.
  *
- * Everything outside the layer block (MISC_CFG, the ROT_M and SCALE_INIT
- * registers) has the same bit layout on both series; only where the layer's
- * own block sits differs, and that comes from the layer table.
+ * The layer block's internal offsets and the ROT_M/SCALE_INIT registers are
+ * the same on every series; where the block starts, how wide its fields are
+ * and where DEG_FORCE lives come from the variant.
  */
 static bool epic_vl_transform_active(SifliEpicState *s, const EpicLayer *l)
 {
+    const EpicGeometry *g = s->variant->geom;
     uint32_t rot = s->reg[(l->cfg_off + EPIC_XF_ROT_DELTA) / 4];
     uint32_t misc = s->reg[l->misc_off / 4];
     uint32_t mcfg1 = s->reg[l->rot_m_off / 4];
     uint32_t pitch_h = s->reg[(l->cfg_off + EPIC_XF_SCALE_H_DELTA) / 4] &
-                       EPIC_VL_SCALE_RATIO_XPITCH_Msk;
+                       g->pitch_msk;
     uint32_t pitch_v = s->reg[(l->cfg_off + EPIC_XF_SCALE_V_DELTA) / 4] &
-                       EPIC_VL_SCALE_RATIO_YPITCH_Msk;
+                       g->pitch_msk;
 
-    if ((rot & EPIC_VL_ROT_DEG_Msk) || (misc & EPIC_VL_MISC_CFG_DEG_FORCE) ||
+    if ((rot & EPIC_VL_ROT_DEG_Msk) || (rot & g->deg_force_rot) ||
+        (misc & g->deg_force_misc) ||
         (mcfg1 & EPIC_VL_ROT_M_CFG1_M_MODE)) {
         return true;
     }
@@ -648,10 +736,8 @@ static bool epic_vl_transform_active(SifliEpicState *s, const EpicLayer *l)
         (pitch_v != EPIC_VL_SCALE_1 && pitch_v != 0)) {
         return true;
     }
-    if ((s->reg[l->scale_init_off / 4] &
-         EPIC_VL_SCALE_INIT_CFG1_X_VAL_Msk) ||
-        (s->reg[(l->scale_init_off + 4) / 4] &
-         EPIC_VL_SCALE_INIT_CFG2_Y_VAL_Msk)) {
+    if ((s->reg[l->scale_init_off / 4] & g->init_msk) ||
+        (s->reg[(l->scale_init_off + 4) / 4] & g->init_msk)) {
         return true;
     }
     return false;
@@ -676,40 +762,42 @@ typedef struct EpicVlTransform {
 static void epic_vl_transform_init(SifliEpicState *s, const EpicLayer *l,
                                    EpicVlTransform *t)
 {
+    const EpicGeometry *g = s->variant->geom;
     uint32_t tl = s->reg[l->tl_off / 4];
     uint32_t rot = s->reg[(l->cfg_off + EPIC_XF_ROT_DELTA) / 4];
     uint32_t misc = s->reg[l->misc_off / 4];
     uint32_t mcfg1 = s->reg[l->rot_m_off / 4];
     uint32_t mcfg2 = s->reg[(l->rot_m_off + 4) / 4];
     uint32_t mcfg3 = s->reg[(l->rot_m_off + 8) / 4];
-    int32_t pivot_x = epic_vl_signed(mcfg2, EPIC_VL_ROT_M_CFG2_M_PIVOT_X_Msk,
-                                     EPIC_VL_ROT_M_CFG2_M_PIVOT_X_Pos);
-    int32_t pivot_y = epic_vl_signed(mcfg2, EPIC_VL_ROT_M_CFG2_M_PIVOT_Y_Msk,
-                                     EPIC_VL_ROT_M_CFG2_M_PIVOT_Y_Pos);
+    int32_t pivot_x = epic_vl_signed(mcfg2, g->pivot_msk,
+                                     EPIC_VL_ROT_M_CFG2_M_PIVOT_X_Pos,
+                                     g->pivot_sign_bit);
+    int32_t pivot_y = epic_vl_signed(mcfg2, g->pivot_msk << 16,
+                                     EPIC_VL_ROT_M_CFG2_M_PIVOT_Y_Pos,
+                                     g->pivot_sign_bit);
 
-    t->lx0 = tl & EPIC_CANVAS_X_Msk;
-    t->ly0 = (tl & EPIC_CANVAS_Y_Msk) >> EPIC_CANVAS_Y_Pos;
+    t->lx0 = tl & g->coord_msk;
+    t->ly0 = (tl & (g->coord_msk << 16)) >> EPIC_CANVAS_Y_Pos;
     t->pitch_x = s->reg[(l->cfg_off + EPIC_XF_SCALE_H_DELTA) / 4] &
-                 EPIC_VL_SCALE_RATIO_XPITCH_Msk;
+                 g->pitch_msk;
     t->pitch_y = s->reg[(l->cfg_off + EPIC_XF_SCALE_V_DELTA) / 4] &
-                 EPIC_VL_SCALE_RATIO_YPITCH_Msk;
-    t->init_x = s->reg[l->scale_init_off / 4] &
-                EPIC_VL_SCALE_INIT_CFG1_X_VAL_Msk;
-    t->init_y = s->reg[(l->scale_init_off + 4) / 4] &
-                EPIC_VL_SCALE_INIT_CFG2_Y_VAL_Msk;
+                 g->pitch_msk;
+    t->init_x = s->reg[l->scale_init_off / 4] & g->init_msk;
+    t->init_y = s->reg[(l->scale_init_off + 4) / 4] & g->init_msk;
     t->pivot_x_16p16 = (int64_t)pivot_x << 16;
     t->pivot_y_16p16 = (int64_t)pivot_y << 16;
-    t->xtl = epic_vl_signed(mcfg3, EPIC_VL_ROT_M_CFG3_M_XTL_Msk,
-                            EPIC_VL_ROT_M_CFG3_M_XTL_Pos);
-    t->ytl = epic_vl_signed(mcfg3, EPIC_VL_ROT_M_CFG3_M_YTL_Msk,
-                            EPIC_VL_ROT_M_CFG3_M_YTL_Pos);
+    t->xtl = epic_vl_signed(mcfg3, g->xtl_msk, EPIC_VL_ROT_M_CFG3_M_XTL_Pos,
+                            g->xtl_sign_bit);
+    t->ytl = epic_vl_signed(mcfg3, g->xtl_msk << 16,
+                            EPIC_VL_ROT_M_CFG3_M_YTL_Pos, g->xtl_sign_bit);
     t->rotating = (rot & EPIC_VL_ROT_DEG_Msk) ||
-                  (misc & EPIC_VL_MISC_CFG_DEG_FORCE) ||
+                  (rot & g->deg_force_rot) ||
+                  (misc & g->deg_force_misc) ||
                   (mcfg1 & EPIC_VL_ROT_M_CFG1_M_MODE);
     t->sin_q16 = 0;
     t->cos_q16 = 0;
     if (t->rotating) {
-        epic_vl_sin_cos(rot, misc, &t->sin_q16, &t->cos_q16);
+        epic_vl_sin_cos(s, rot, misc, &t->sin_q16, &t->cos_q16);
     }
 }
 
@@ -909,16 +997,148 @@ static void epic_layer_decode_56x(uint32_t cfg, uint32_t misc,
     out->mirrored = (misc & EPIC_L_CFG56_MIRROR) != 0;
 }
 
+/*
+ * 57x's CFG word: four-bit FORMAT like 52x, but the bits above it were
+ * rearranged rather than shifted. Checked against sf32lb57x/epic.h.
+ */
+static void epic_layer_decode_57x(uint32_t cfg, uint32_t misc,
+                                  EpicLayerCfg *out)
+{
+    out->format = cfg & EPIC_L_CFG57_FORMAT_Msk;
+    out->src_bpp = epic_src_bpp(out->format);
+    out->src_stride = (cfg & EPIC_L_CFG57_WIDTH_Msk) >> EPIC_L_CFG57_WIDTH_Pos;
+    out->alpha = (cfg & EPIC_L_CFG57_ALPHA_Msk) >> EPIC_L_CFG57_ALPHA_Pos;
+    out->active = (cfg & EPIC_L_CFG57_ACTIVE) != 0;
+    out->alpha_sel = (cfg & EPIC_L_CFG57_ALPHA_SEL) != 0;
+    out->blend = (cfg & EPIC_L_CFG57_ALPHA_BLEND) != 0;
+    out->filter_en = (cfg & EPIC_L_CFG57_FILTER_EN) != 0;
+    out->mirrored = (misc & (EPIC_VL_MISC_CFG_H_MIRROR |
+                             EPIC_VL_MISC_CFG_V_MIRROR)) != 0;
+}
+
+/*
+ * Where the registers outside the layer blocks are, per series. The 52x set
+ * is also 56x's; 58x shares it up to MASK_CFG and then drops the co-engine.
+ */
+static const EpicGlobals epic_globals_52x = {
+    .command = SIFLI_EPIC_COMMAND, .status = SIFLI_EPIC_STATUS,
+    .eof_irq = SIFLI_EPIC_EOF_IRQ, .setting = SIFLI_EPIC_SETTING,
+    .canvas_tl = SIFLI_EPIC_CANVAS_TL_POS,
+    .canvas_br = SIFLI_EPIC_CANVAS_BR_POS,
+    .canvas_bg = SIFLI_EPIC_CANVAS_BG,
+    .mask_cfg = SIFLI_EPIC_MASK_CFG, .mask_tl = SIFLI_EPIC_MASK_TL_POS,
+    .mask_br = SIFLI_EPIC_MASK_BR_POS, .mask_src = SIFLI_EPIC_MASK_SRC,
+    .coeng_cfg = SIFLI_EPIC_COENG_CFG,
+    .ahb_ctrl = SIFLI_EPIC_AHB_CTRL, .ahb_mem = SIFLI_EPIC_AHB_MEM,
+    .ahb_stride = SIFLI_EPIC_AHB_STRIDE,
+};
+
+static const EpicGlobals epic_globals_57x = {
+    .command = SIFLI_EPIC_COMMAND, .status = SIFLI_EPIC_STATUS,
+    .eof_irq = SIFLI_EPIC_EOF_IRQ, .setting = SIFLI_EPIC_SETTING,
+    .canvas_tl = SIFLI_EPIC_CANVAS_TL_POS,
+    .canvas_br = SIFLI_EPIC_CANVAS_BR_POS,
+    .canvas_bg = SIFLI_EPIC_CANVAS_BG,
+    .mask_cfg = SIFLI_EPIC57_MASK_CFG, .mask_tl = SIFLI_EPIC57_MASK_TL_POS,
+    .mask_br = SIFLI_EPIC57_MASK_BR_POS, .mask_src = SIFLI_EPIC57_MASK_SRC,
+    .coeng_cfg = SIFLI_EPIC57_COENG_CFG,
+    .ahb_ctrl = SIFLI_EPIC57_AHB_CTRL, .ahb_mem = SIFLI_EPIC57_AHB_MEM,
+    .ahb_stride = SIFLI_EPIC57_AHB_STRIDE,
+};
+
+/* 58x has no COENG_CFG; MASK and CANVAS stay where 52x put them. */
+static const EpicGlobals epic_globals_58x = {
+    .command = SIFLI_EPIC_COMMAND, .status = SIFLI_EPIC_STATUS,
+    .eof_irq = SIFLI_EPIC_EOF_IRQ, .setting = SIFLI_EPIC_SETTING,
+    .canvas_tl = SIFLI_EPIC_CANVAS_TL_POS,
+    .canvas_br = SIFLI_EPIC_CANVAS_BR_POS,
+    .canvas_bg = SIFLI_EPIC_CANVAS_BG,
+    .mask_cfg = SIFLI_EPIC_MASK_CFG, .mask_tl = SIFLI_EPIC_MASK_TL_POS,
+    .mask_br = SIFLI_EPIC_MASK_BR_POS, .mask_src = SIFLI_EPIC_MASK_SRC,
+    .coeng_cfg = 0,
+    .ahb_ctrl = SIFLI_EPIC58_AHB_CTRL, .ahb_mem = SIFLI_EPIC58_AHB_MEM,
+    .ahb_stride = SIFLI_EPIC58_AHB_STRIDE,
+};
+
+static const EpicGeometry epic_geom_52x = {
+    .coord_msk = 0x3ff,
+    .extents_msk = 0x3ff,
+    .pitch_msk = 0x3ffffff,
+    .init_msk = 0x3ffffff,
+    .pivot_msk = 0x7ff,
+    .pivot_sign_bit = 10,
+    .xtl_msk = 0x7ff,
+    .xtl_sign_bit = 10,
+    .o_format_msk = 0x3u << 1,
+    .mask_width_msk = 0x1fffu << 14,
+    .mask_width_pos = 14,
+    .mask_active = BIT(28),
+    .deg_force_misc = BIT(29),
+};
+
+static const EpicGeometry epic_geom_57x = {
+    .coord_msk = EPIC_57_COORD_Msk,
+    .extents_msk = EPIC_57_EXTENTS_Msk,
+    .pitch_msk = EPIC_57_PITCH_Msk,
+    .init_msk = EPIC_57_PITCH_Msk,
+    .pivot_msk = EPIC_57_PIVOT_Msk,
+    .pivot_sign_bit = EPIC_57_PIVOT_SIGN_BIT,
+    .xtl_msk = EPIC_57_PIVOT_Msk,
+    .xtl_sign_bit = EPIC_57_PIVOT_SIGN_BIT,
+    .o_format_msk = EPIC_57_O_FORMAT_Msk,
+    .mask_width_msk = EPIC_57_MASK_WIDTH_Msk,
+    .mask_width_pos = EPIC_57_MASK_WIDTH_Pos,
+    .mask_active = EPIC_57_MASK_ACTIVE,
+    .deg_force_rot = BIT(12),
+};
+
+/* 58x keeps the 52x geometry and the 56x decode. */
+static const EpicGeometry epic_geom_58x = {
+    .coord_msk = 0x3ff,
+    .extents_msk = 0x3ff,
+    .pitch_msk = 0x3ffffff,
+    .init_msk = 0x3ffffff,
+    .pivot_msk = 0x7ff,
+    .pivot_sign_bit = 10,
+    .xtl_msk = 0x7ff,
+    .xtl_sign_bit = 10,
+    .o_format_msk = 0x3u << 1,
+    .mask_width_msk = 0x1fffu << 14,
+    .mask_width_pos = 14,
+    .mask_active = BIT(28),
+    .deg_force_misc = BIT(29),
+};
+
 static const SifliEpicVariant epic_variant_52x = {
     .decode = epic_layer_decode_52x,
     .layers = epic_layers_52x,
     .num_layers = ARRAY_SIZE(epic_layers_52x),
+    .globals = &epic_globals_52x,
+    .geom = &epic_geom_52x,
 };
 
 static const SifliEpicVariant epic_variant_56x = {
     .decode = epic_layer_decode_56x,
     .layers = epic_layers_56x,
     .num_layers = ARRAY_SIZE(epic_layers_56x),
+    .globals = &epic_globals_52x,
+    .geom = &epic_geom_52x,
+};
+
+static const SifliEpicVariant epic_variant_57x = {
+    .decode = epic_layer_decode_57x,
+    .layers = epic_layers_57x,
+    .num_layers = ARRAY_SIZE(epic_layers_57x),
+    .globals = &epic_globals_57x,
+    .geom = &epic_geom_57x,
+};
+
+static const SifliEpicVariant epic_variant_58x = {
+    .decode = epic_layer_decode_56x,
+    .layers = epic_layers_58x,
+    .num_layers = ARRAY_SIZE(epic_layers_58x),
+    .globals = &epic_globals_58x,
+    .geom = &epic_geom_58x,
 };
 
 /*
@@ -942,18 +1162,19 @@ static void epic_draw_layer_transformed(SifliEpicState *s, const EpicLayer *l,
                                         unsigned cy0, unsigned cw, unsigned ch,
                                         unsigned dst_bpp, unsigned o_format)
 {
+    const EpicGeometry *g = s->variant->geom;
     uint32_t cfg = s->reg[l->cfg_off / 4];
     uint32_t br = s->reg[l->br_off / 4];
     uint32_t extents = s->reg[(l->cfg_off + EPIC_XF_EXTENTS_DELTA) / 4];
     /* SRC may be an SBUS alias; the machine maps it onto the same memory. */
     uint32_t src = s->reg[l->src_off / 4];
     EpicLayerCfg lc;
-    unsigned max_col = (extents & EPIC_VL_EXTENTS_MAX_COL_Msk) >>
+    unsigned max_col = (extents & (g->extents_msk << 16)) >>
                        EPIC_VL_EXTENTS_MAX_COL_Pos;
-    unsigned max_line = (extents & EPIC_VL_EXTENTS_MAX_LINE_Msk) >>
+    unsigned max_line = (extents & g->extents_msk) >>
                         EPIC_VL_EXTENTS_MAX_LINE_Pos;
-    unsigned lx1 = br & EPIC_CANVAS_X_Msk;
-    unsigned ly1 = (br & EPIC_CANVAS_Y_Msk) >> EPIC_CANVAS_Y_Pos;
+    unsigned lx1 = br & g->coord_msk;
+    unsigned ly1 = (br & (g->coord_msk << 16)) >> EPIC_CANVAS_Y_Pos;
     EpicVlTransform t;
     unsigned x, y;
 
@@ -1053,17 +1274,19 @@ static void epic_draw_layer(SifliEpicState *s, const EpicLayer *l,
                             unsigned cw, unsigned ch, unsigned dst_bpp,
                             unsigned o_format)
 {
+    const EpicGlobals *glob = s->variant->globals;
+    const EpicGeometry *g = s->variant->geom;
     uint32_t cfg = s->reg[l->cfg_off / 4];
     uint32_t tl = s->reg[l->tl_off / 4];
     uint32_t br = s->reg[l->br_off / 4];
     /* SRC may be an SBUS alias; the machine maps it onto the same memory. */
     uint32_t src = s->reg[l->src_off / 4];
-    uint32_t coeng = s->reg[SIFLI_EPIC_COENG_CFG / 4];
+    uint32_t coeng = glob->coeng_cfg ? s->reg[glob->coeng_cfg / 4] : 0;
     EpicLayerCfg lc;
-    unsigned lx0 = tl & EPIC_CANVAS_X_Msk;
-    unsigned ly0 = (tl & EPIC_CANVAS_Y_Msk) >> EPIC_CANVAS_Y_Pos;
-    unsigned lx1 = br & EPIC_CANVAS_X_Msk;
-    unsigned ly1 = (br & EPIC_CANVAS_Y_Msk) >> EPIC_CANVAS_Y_Pos;
+    unsigned lx0 = tl & g->coord_msk;
+    unsigned ly0 = (tl & (g->coord_msk << 16)) >> EPIC_CANVAS_Y_Pos;
+    unsigned lx1 = br & g->coord_msk;
+    unsigned ly1 = (br & (g->coord_msk << 16)) >> EPIC_CANVAS_Y_Pos;
     unsigned x, y;
 
     s->variant->decode(cfg, s->reg[l->misc_off / 4], &lc);
@@ -1176,19 +1399,21 @@ static void epic_draw_layer(SifliEpicState *s, const EpicLayer *l,
 
 static void epic_run(SifliEpicState *s)
 {
-    uint32_t tl = s->reg[SIFLI_EPIC_CANVAS_TL_POS / 4];
-    uint32_t br = s->reg[SIFLI_EPIC_CANVAS_BR_POS / 4];
-    uint32_t bg = s->reg[SIFLI_EPIC_CANVAS_BG / 4];
-    uint32_t ahb_ctrl = s->reg[SIFLI_EPIC_AHB_CTRL / 4];
-    uint32_t mem = s->reg[SIFLI_EPIC_AHB_MEM / 4];
-    uint32_t gap = s->reg[SIFLI_EPIC_AHB_STRIDE / 4];
-    unsigned o_format = (ahb_ctrl & EPIC_AHB_CTRL_O_FORMAT_Msk) >>
+    const EpicGlobals *glob = s->variant->globals;
+    const EpicGeometry *g = s->variant->geom;
+    uint32_t tl = s->reg[glob->canvas_tl / 4];
+    uint32_t br = s->reg[glob->canvas_br / 4];
+    uint32_t bg = s->reg[glob->canvas_bg / 4];
+    uint32_t ahb_ctrl = s->reg[glob->ahb_ctrl / 4];
+    uint32_t mem = s->reg[glob->ahb_mem / 4];
+    uint32_t gap = s->reg[glob->ahb_stride / 4];
+    unsigned o_format = (ahb_ctrl & g->o_format_msk) >>
                         EPIC_AHB_CTRL_O_FORMAT_Pos;
-    unsigned dst_bpp = epic_dst_bpp(o_format);
-    unsigned x0 = tl & EPIC_CANVAS_X_Msk;
-    unsigned y0 = (tl & EPIC_CANVAS_Y_Msk) >> EPIC_CANVAS_Y_Pos;
-    unsigned x1 = br & EPIC_CANVAS_X_Msk;
-    unsigned y1 = (br & EPIC_CANVAS_Y_Msk) >> EPIC_CANVAS_Y_Pos;
+    unsigned dst_bpp;
+    unsigned x0 = tl & g->coord_msk;
+    unsigned y0 = (tl & (g->coord_msk << 16)) >> EPIC_CANVAS_Y_Pos;
+    unsigned x1 = br & g->coord_msk;
+    unsigned y1 = (br & (g->coord_msk << 16)) >> EPIC_CANVAS_Y_Pos;
     unsigned w, h, row_bytes, stride, i;
     g_autofree uint8_t *canvas = NULL;
     /*
@@ -1205,6 +1430,20 @@ static void epic_run(SifliEpicState *s)
         .b = (bg & EPIC_CANVAS_BG_BLUE_Msk) >> EPIC_CANVAS_BG_BLUE_Pos,
         .a = 255,
     };
+
+    /*
+     * Four output formats are implemented. 57x's field is four bits wide and
+     * adds A8/GRAY8; drawing those as if they were RGB565 would be worse than
+     * saying so.
+     */
+    if (o_format > EPIC_OUT_ARGB8565) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "sifli-epic: output format %u is not implemented; the "
+                      "job completes without drawing\n", o_format);
+        epic_finish(s);
+        return;
+    }
+    dst_bpp = epic_dst_bpp(o_format);
 
     if (ahb_ctrl & EPIC_AHB_CTRL_DESTINATION) {
         qemu_log_mask(LOG_GUEST_ERROR,
@@ -1336,36 +1575,39 @@ static void epic_write(void *opaque, hwaddr addr, uint64_t value,
     field = (size == 4) ? ~0u : (((1u << (size * 8)) - 1) << shift);
     v = ((uint32_t)value << shift) & field;
 
-    switch (index * 4) {
-    case SIFLI_EPIC_COMMAND:
-        /*
-         * RESET is accepted and does nothing beyond the clearing the write
-         * itself implies: nothing here is mid-flight to cancel.
-         */
-        if (v & EPIC_COMMAND_START) {
-            epic_run(s);
+    {
+        const EpicGlobals *g = s->variant->globals;
+
+        if (index * 4 == g->command) {
+            /*
+             * RESET is accepted and does nothing beyond the clearing the
+             * write itself implies: nothing here is mid-flight to cancel.
+             */
+            if (v & EPIC_COMMAND_START) {
+                epic_run(s);
+            }
+            return;
         }
-        return;
 
-    case SIFLI_EPIC_EOF_IRQ:
-        /*
-         * Every bit the HAL writes here is write-one-to-clear: it
-         * acknowledges by writing back the status it read. The cause bits
-         * share the register and clear the same way.
-         */
-        s->reg[index] &= ~v;
-        epic_update_irq(s);
-        return;
+        if (index * 4 == g->eof_irq) {
+            /*
+             * Every bit the HAL writes here is write-one-to-clear: it
+             * acknowledges by writing back the status it read. The cause
+             * bits share the register and clear the same way.
+             */
+            s->reg[index] &= ~v;
+            epic_update_irq(s);
+            return;
+        }
 
-    case SIFLI_EPIC_SETTING:
-        s->reg[index] = (s->reg[index] & ~field) | v;
-        epic_update_irq(s);
-        return;
-
-    default:
-        s->reg[index] = (s->reg[index] & ~field) | v;
-        return;
+        if (index * 4 == g->setting) {
+            s->reg[index] = (s->reg[index] & ~field) | v;
+            epic_update_irq(s);
+            return;
+        }
     }
+
+    s->reg[index] = (s->reg[index] & ~field) | v;
 }
 
 static const MemoryRegionOps sifli_epic_ops = {
@@ -1411,9 +1653,13 @@ static void sifli_epic_realize(DeviceState *dev, Error **errp)
         s->variant = &epic_variant_52x;
     } else if (!strcmp(s->variant_name, "56x")) {
         s->variant = &epic_variant_56x;
+    } else if (!strcmp(s->variant_name, "57x")) {
+        s->variant = &epic_variant_57x;
+    } else if (!strcmp(s->variant_name, "58x")) {
+        s->variant = &epic_variant_58x;
     } else {
-        error_setg(errp, "%s: unknown variant '%s', expected 52x or 56x",
-                   TYPE_SIFLI_EPIC, s->variant_name);
+        error_setg(errp, "%s: unknown variant '%s', expected 52x, 56x, 57x "
+                   "or 58x", TYPE_SIFLI_EPIC, s->variant_name);
     }
 }
 

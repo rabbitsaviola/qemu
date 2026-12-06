@@ -1,8 +1,10 @@
 /*
  * SiFli EPIC 2D graphics engine
  *
- * Register map from the SiFli SDK's drivers/cmsis/sf32lb52x/epic.h. See
- * hw/display/sifli-epic.c for what the model does and does not reproduce.
+ * Register map from the SiFli SDK's drivers/cmsis/sf32lb<series>/epic.h. The
+ * block is not identical across series -- field widths, layer count and some
+ * register offsets differ -- so hw/display/sifli-epic.c selects a variant per
+ * machine. See that file for what the model does and does not reproduce.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -106,7 +108,50 @@ enum {
     SIFLI_EPIC_ML_STAT          = 0x154,
     SIFLI_EPIC_MEM_IF_STAT      = 0x158,
 
-    SIFLI_EPIC_NUM_REGS         = 0x15c / 4,
+    /*
+     * The block is not the same on every series. 57x adds JPEG, decompression
+     * and colour-matrix engines between the co-engine and the AHB interface,
+     * which pushes MASK from 0x0C0 to 0x0E0, COENG to 0x0F0 and the AHB
+     * registers to 0x15C; its transform registers follow at 0x16C. 58x keeps
+     * the 52x offsets up to MASK, drops the co-engine entirely and puts the
+     * AHB registers at 0xD8. The variant tables in hw/display/sifli-epic.c
+     * carry the offsets each series actually uses; the names above are the
+     * 52x/56x ones.
+     *
+     * The array is sized for the largest block (57x ends at 0x1FC) so that
+     * one state struct serves every variant.
+     */
+    SIFLI_EPIC_NUM_REGS         = 0x200 / 4,
+
+    /* 57x register offsets that differ from the names above. */
+    SIFLI_EPIC57_MASK_CFG       = 0x0e0,
+    SIFLI_EPIC57_MASK_TL_POS    = 0x0e4,
+    SIFLI_EPIC57_MASK_BR_POS    = 0x0e8,
+    SIFLI_EPIC57_MASK_SRC       = 0x0ec,
+    SIFLI_EPIC57_COENG_CFG      = 0x0f0,
+    SIFLI_EPIC57_AHB_CTRL       = 0x15c,
+    SIFLI_EPIC57_AHB_MEM        = 0x160,
+    SIFLI_EPIC57_AHB_STRIDE     = 0x164,
+    SIFLI_EPIC57_VL_ROT_M_CFG1  = 0x16c,
+    SIFLI_EPIC57_VL_SCALE_INIT_CFG1 = 0x178,
+
+    /*
+     * 57x's L2 is the matrix layer: it has no EXTENTS register, so its
+     * FILTER/SRC/FILL/MISC sit four bytes below the 52x/56x ones.
+     */
+    SIFLI_EPIC57_L2_FILTER      = 0x09c,
+    SIFLI_EPIC57_L2_SRC         = 0x0a0,
+    SIFLI_EPIC57_L2_FILL        = 0x0a4,
+    SIFLI_EPIC57_L2_MISC_CFG    = 0x0a8,
+
+    /* 58x AHB offsets; it has no COENG_CFG. */
+    SIFLI_EPIC58_AHB_CTRL       = 0x0d8,
+    SIFLI_EPIC58_AHB_MEM        = 0x0dc,
+    SIFLI_EPIC58_AHB_STRIDE     = 0x0e0,
+    SIFLI_EPIC58_VL_ROT_M_CFG1  = 0x0e8,
+    SIFLI_EPIC58_VL_SCALE_INIT_CFG1 = 0x0f4,
+    SIFLI_EPIC58_L2_ROT_M_CFG1  = 0x0fc,
+    SIFLI_EPIC58_L2_SCALE_INIT_CFG1 = 0x108,
 };
 
 /* COMMAND */
@@ -199,6 +244,40 @@ enum {
 #define EPIC_L_CFG56_FILTER_EN      BIT(14)
 /* In MISC_CFG rather than CFG, as on 52x. */
 #define EPIC_L_CFG56_MIRROR         BIT(2)
+
+/*
+ * 57x rearranges the same CFG word again: it keeps the 52x four-bit FORMAT
+ * (A2 is supported there), but moves ALPHA_BLEND down to bit 13, FILTER_EN to
+ * 14, widens WIDTH to fifteen bits and puts ACTIVE at the top. It is neither
+ * the 52x layout nor the 56x one, so it gets its own decode.
+ */
+#define EPIC_L_CFG57_FORMAT_Msk     (0xfu << 0)
+#define EPIC_L_CFG57_ALPHA_SEL      BIT(4)
+#define EPIC_L_CFG57_ALPHA_Pos      5
+#define EPIC_L_CFG57_ALPHA_Msk      (0xffu << 5)
+#define EPIC_L_CFG57_ALPHA_BLEND    BIT(13)
+#define EPIC_L_CFG57_FILTER_EN      BIT(14)
+#define EPIC_L_CFG57_WIDTH_Pos      16
+#define EPIC_L_CFG57_WIDTH_Msk      (0x7fffu << 16)
+#define EPIC_L_CFG57_ACTIVE         BIT(31)
+
+/*
+ * The coordinate and transform fields widen on 57x: TL/BR and EXTENTS become
+ * thirteen bits, the rotation-matrix extents and pivot fourteen, and the
+ * scale ratio and initial phase twenty-nine. The model takes every one of
+ * these widths from the variant, because reading a 57x register set with the
+ * 52x masks would silently drop the high bits of a rotated layer larger than
+ * 1023 pixels.
+ */
+#define EPIC_57_COORD_Msk           (0x1fffu << 0)
+#define EPIC_57_EXTENTS_Msk         (0x1fffu << 0)
+#define EPIC_57_PITCH_Msk           (0x1fffffffu << 0)
+#define EPIC_57_PIVOT_Msk           (0x3fffu << 0)
+#define EPIC_57_PIVOT_SIGN_BIT      13
+#define EPIC_57_MASK_WIDTH_Pos      16
+#define EPIC_57_MASK_WIDTH_Msk      (0x1fffu << 16)
+#define EPIC_57_MASK_ACTIVE         BIT(31)
+#define EPIC_57_O_FORMAT_Msk        (0xfu << 1)
 
 /* Source pixel formats, from EPIC_L0_CFG_FMT_*. */
 enum {
