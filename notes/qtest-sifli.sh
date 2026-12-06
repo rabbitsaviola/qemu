@@ -1486,6 +1486,69 @@ check 0x2        "压缩使能：CNDTR 不动"
 check 0x0        "CCR.RESET 清掉所有寄存器"
 
 echo
+echo "[22] EPIC：ARGB8565 与 A8/A4/A2 源"
+# 每次画之前把目标重写成白色，CANVAS_BG 的 ALL_BLENDING_BYPASS（bit25）保住
+# 它；L0 两个像素，输出 RGB565。A8/A4/A2 的颜色来自 L0_FILL，覆盖度来自源。
+out=$(run \
+    'writel 0x50007010 0' \
+    'writel 0x50007014 1' \
+    'writel 0x50007018 0x02000000' \
+    'writel 0x500070f8 0' \
+    'writel 0x500070fc 0x20008000' \
+    'writel 0x50007100 0' \
+    'writel 0x50007054 0' \
+    'writel 0x50007058 1' \
+    'write 0x20008000 4 0xffffffff' \
+    'write 0x20004000 6 0x00f880e007ff' \
+    'writel 0x50007060 0x20004000' \
+    'writel 0x50007050 0x40060003' \
+    'writel 0x50007000 1' \
+    'read 0x20008000 4' \
+    'write 0x20008000 4 0xffffffff' \
+    'write 0x20004000 2 0x80ff' \
+    'writel 0x50007064 0x00ff0000' \
+    'writel 0x50007060 0x20004000' \
+    'writel 0x50007050 0x40020004' \
+    'writel 0x50007000 1' \
+    'read 0x20008000 4' \
+    'write 0x20008000 4 0xffffffff' \
+    'writel 0x50007050 0xc0021004' \
+    'writel 0x50007000 1' \
+    'read 0x20008000 4' \
+    'write 0x20008000 4 0xffffffff' \
+    'write 0x20004000 1 0xf8' \
+    'writel 0x50007050 0x40010005' \
+    'writel 0x50007000 1' \
+    'read 0x20008000 4' \
+    'write 0x20008000 4 0xffffffff' \
+    'write 0x20004000 1 0x0e' \
+    'writel 0x50007050 0x40010007' \
+    'writel 0x50007000 1' \
+    'read 0x20008000 4' \
+    'write 0x20008000 8 0xffffffffffffffff' \
+    'writel 0x50007014 0x00010001' \
+    'writel 0x50007058 0x00010001' \
+    'write 0x20004000 4 0xf8ee0fee' \
+    'writel 0x50007050 0x40020005' \
+    'writel 0x50007000 1' \
+    'read 0x20008000 8' \
+    'write 0x20008000 4 0xffffffff' \
+    'writel 0x50007014 1' \
+    'writel 0x50007058 1' \
+    'writel 0x50007050 0x40001014' \
+    'writel 0x50007000 1' \
+    'read 0x20008000 4')
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check 0xeffbe007         "ARGB8565 按 3 字节步进"
+check 0xeffb00f8         "A8 覆盖度 + FILL 颜色"
+check 0xf7fdeffb         "A8 覆盖度再乘全局 alpha"
+check 0xaefb00f8         "A4 低半字节在前"
+check 0xaafa00f8         "A2 低位在前"
+check 0xaefb00f800f8ffff "A4 行按字节步进并对齐"
+check 0xeffbeffb         "零步长 MONO：FILL + 常量 alpha"
+
+echo
 if [ "$FAILED" -eq 0 ]; then
     echo "全部通过。"
     exit 0

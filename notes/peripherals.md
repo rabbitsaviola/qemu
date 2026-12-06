@@ -612,10 +612,10 @@ EZIP 图层、只拒绝旋转它（`bf0_hal_epic.c:6196-6204`），缩放时 `SC
 565 系按位复制扩成 8888——EPIC 再打包回 565 输出时无损；888/888A 与 EPIC 的
 字节序本来就一致，直接搬。**认不出的 format 记一笔并丢帧**，绝不按别的格式硬解。
 
-**解码出来的 alpha 一定会参与混合**，哪怕 `Ln_CFG` 里 `ALPHA_SEL` 和
-`ALPHA_BLEND` 都没置。HAL 给这种图层传的是 `EPIC_LAYER_OPAQUE`，于是两个位
-都不置（`bf0_hal_epic.c:3098`），按普通图层的读法会被当成全不透明。但 SDK 自带
-的 `example_ezip` 用例（`example/hal_example/src/example/example_ezip.c`）拿
+**解码出来的 alpha 默认参与混合**：`ALPHA_SEL`/`ALPHA_BLEND` 都不置时，模型取
+像素自己的 alpha（普通 RGB 源就是 255）。HAL 给这种图层传的是
+`EPIC_LAYER_OPAQUE`，于是两个位都不置（`bf0_hal_epic.c:3098`），而 SDK 自带的
+`example_ezip` 用例（`example/hal_example/src/example/example_ezip.c`）拿
 资产自己算了期望像素，期望值就是按解码 alpha 混到背景上的，所以真机确实在混。
 
 **`OUT_SEL = EPIC` 的作业永远用 `END` 收尾，绝不用错误位。** EPIC 清它的
@@ -662,13 +662,19 @@ EZIP 图层、只拒绝旋转它（`bf0_hal_epic.c:6196-6204`），缩放时 `SC
 `Ln_CFG` 里有 `ALPHA_SEL`(bit4)、`ALPHA[12:5]`、`ALPHA_BLEND`(bit31)。
 HAL 的写法（`bf0_hal_epic.c:1897`、`:4025`）是：
 
-- 源带 alpha 通道（非 RGB565/RGB888/MONO）→ 置 `ALPHA_BLEND`，逐像素取 `px.a`
+- 源带 alpha 通道（非 RGB565/RGB888/MONO）→ 置 `ALPHA_BLEND`，取
+  `px.a * ALPHA / 255`
 - 源不带 alpha → 置 `ALPHA_SEL`，用 `ALPHA` 常量
-- 整层不透明 → 两个都不置，`ALPHA` 填 255
+- 整层不透明 → 两个都不置，取像素自己的 alpha（彩色源就是 255）
 
 注意 `ALPHA` 字段在**前两种情况下都会被写**，所以判断顺序是
 **先 `ALPHA_SEL`、再 `ALPHA_BLEND`**；反过来会把该逐像素混的图层当成常量混，
 而常量恰好也是调用者传的那个值，看起来"差不多对"——qtest 那节就是钉这个的。
+
+**源格式的字节布局**：ARGB8565 是 **3 字节**——565 小端后面再跟一个 alpha
+字节，不是 2 字节。A8/A4/A2 只存覆盖度，颜色来自该层的 `FILL` 寄存器；A4/A2
+按低位在前打包，每行补齐到整字节。`A8` + `WIDTH=0` 是 HAL 用来画纯色 MONO 的
+特殊编码，此时不读内存、颜色取 `FILL`、覆盖度 255。L8 要调色板，仍未做。
 
 ### 7.4 `CANVAS_BG` 的两个 bypass 位
 
@@ -680,8 +686,8 @@ HAL 的写法（`bf0_hal_epic.c:1897`、`:4025`）是：
 ### 7.5 仍不做的事（记一笔、照常置 STATUS=0，但画出来的是错的）
 
 镜像（`VL_MISC_CFG.H_MIRROR`/`V_MIRROR`：HAL 支持，但 SDK 自己的驱动没有一处
-置它）、YUV 输入、dither、`MASK_*`、A8/A4/A2/L8 源格式（要色彩坐标引擎和调色
-板）、co-engine 图层的**旋转**（HAL 自己就拒，见 §6.5），以及
+置它）、YUV 输入、dither、`MASK_*`、L8 源格式（要调色板）、co-engine 图层的
+**旋转**（HAL 自己就拒，见 §6.5），以及
 `AHB_CTRL.DESTINATION = LCD`（只做写内存）。VL 的旋转和缩放、co-engine 图层的
 **缩放**都**不在**这一类了，见 §7.7。
 

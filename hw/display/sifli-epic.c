@@ -35,9 +35,9 @@
  *
  * What is still not here, and is logged rather than silently mis-drawn:
  * mirroring (the HAL supports it, the SDK's own drivers never ask for it),
- * YUV input, dithering, masking (MASK_*), the A8/A4/A2/L8 source formats
- * (they want the colour coordinate engine and the palette), rotation of a
- * co-engine layer, and output straight to the LCD (AHB_CTRL.DESTINATION). A
+ * YUV input, dithering, masking (MASK_*), the L8 source format (it needs
+ * the palette), rotation of a co-engine layer, and output straight to the
+ * LCD (AHB_CTRL.DESTINATION). A
  * job that uses one of those still completes, so that firmware waiting on it
  * is not left hanging, but the pixels it produced are not the ones hardware
  * would have produced.
@@ -149,22 +149,52 @@ typedef struct EpicPixel {
     uint8_t r, g, b, a;
 } EpicPixel;
 
+/*
+ * What a layer's CFG says, plus the one thing that comes from the MISC_CFG
+ * beside it. Both drawing paths read the same fields out of the same word, so
+ * it is decoded once here rather than once per path.
+ */
+typedef struct EpicLayerCfg {
+    unsigned format;        /* CFG.FORMAT, one of the EPIC_FMT_* */
+    unsigned src_bpp;       /* bytes per source pixel, from the format */
+    unsigned src_stride;    /* bytes per source row */
+    unsigned alpha;         /* CFG.ALPHA, the alpha to use when told to */
+    bool active;            /* CFG.ACTIVE: this layer is part of the job */
+    bool alpha_sel;         /* take the alpha from CFG rather than the pixel */
+    bool blend;             /* scale the pixel's own alpha by CFG.ALPHA */
+    bool mirrored;          /* MISC_CFG asks for a flip */
+} EpicLayerCfg;
+
+/*
+ * One series' EPIC: how it reads a layer's configuration, and which layers it
+ * has. The machine picks one by name, because the same binary carries both.
+ *
+ * The two decodes are written out rather than driven from a bitfield table.
+ * There are twelve numbers between them; a table would be a dozen indices
+ * serving a dozen lines, and these can be read against the SDK's own headers
+ * -- where the fields are named the same way -- at a glance.
+ */
+typedef struct SifliEpicVariant {
+    void (*decode)(uint32_t cfg, uint32_t misc, EpicLayerCfg *out);
+    const EpicLayer *layers;
+    unsigned num_layers;
+} SifliEpicVariant;
+
 /* ------------------------------------------------------------------ */
 /* Pixel formats.                                                      */
 /* ------------------------------------------------------------------ */
 
 /*
  * Bytes per pixel of a source layer, by CFG.FORMAT. A4 and A2 are packed,
- * so they have no whole number of bytes per pixel; they are reported as one
- * and refused by epic_layer_pixel(), which is honest about not supporting
- * them rather than indexing off the end of a row.
+ * so they have no whole number of bytes per pixel; epic_read_pixel()
+ * handles their sub-byte addressing separately.
  */
 static unsigned epic_src_bpp(unsigned format)
 {
     switch (format) {
     case EPIC_FMT_RGB565:
-    case EPIC_FMT_ARGB8565:
         return 2;
+    case EPIC_FMT_ARGB8565:
     case EPIC_FMT_RGB888:
         return 3;
     case EPIC_FMT_ARGB8888:
@@ -249,6 +279,28 @@ static EpicPixel epic_decode_pixel(const uint8_t *p, unsigned format)
     return px;
 }
 
+/* Ax layers carry their colour in FILL; ALPHA scales per-pixel coverage. */
+static unsigned epic_layer_alpha(SifliEpicState *s, const EpicLayer *l,
+                                 const EpicLayerCfg *lc, EpicPixel *px)
+{
+    if (lc->format == EPIC_FMT_A8 || lc->format == EPIC_FMT_A4 ||
+        lc->format == EPIC_FMT_A2) {
+        uint32_t fill = s->reg[l->fill_off / 4];
+
+        px->r = (fill >> 16) & 0xff;
+        px->g = (fill >> 8) & 0xff;
+        px->b = fill & 0xff;
+    }
+
+    if (lc->alpha_sel) {
+        return lc->alpha;
+    }
+    if (lc->blend) {
+        return (px->a * lc->alpha + 127) / 255;
+    }
+    return px->a;
+}
+
 static void epic_encode_pixel(uint8_t *p, unsigned o_format, EpicPixel px)
 {
     switch (o_format) {
@@ -284,6 +336,37 @@ static bool epic_guest_read(uint32_t addr, void *buf, size_t len)
                               MEMTXATTRS_UNSPECIFIED, buf, len) == MEMTX_OK;
 }
 
+/* Ax samples are low-bit first, with each row padded to a byte. */
+static bool epic_read_pixel(uint32_t src, unsigned stride, unsigned x,
+                            unsigned y, unsigned format, EpicPixel *px)
+{
+    unsigned bits = format == EPIC_FMT_A4 ? 4 :
+                    format == EPIC_FMT_A2 ? 2 : 0;
+    unsigned bytes = epic_src_bpp(format);
+    uint64_t offset = bits ? (uint64_t)x * bits / 8 : (uint64_t)x * bytes;
+    uint64_t addr = src + (uint64_t)y * stride + offset;
+    uint8_t raw[4];
+
+    /* The HAL encodes a constant-colour MONO layer as A8 with zero stride. */
+    if (!stride && format == EPIC_FMT_A8) {
+        *px = (EpicPixel) { .a = 255 };
+        return true;
+    }
+    if (addr > UINT32_MAX ||
+        !epic_guest_read(addr, raw, bits ? 1 : bytes)) {
+        return false;
+    }
+    if (bits) {
+        unsigned mask = (1u << bits) - 1;
+
+        *px = (EpicPixel) { .a = ((raw[0] >> ((x * bits) % 8)) & mask) *
+                                 (255 / mask) };
+    } else {
+        *px = epic_decode_pixel(raw, format);
+    }
+    return true;
+}
+
 static bool epic_guest_write(uint32_t addr, const void *buf, size_t len)
 {
     return address_space_write(&address_space_memory, addr,
@@ -317,12 +400,10 @@ static void epic_finish(SifliEpicState *s)
 /*
  * Composite one pixel onto the canvas and re-encode it.
  *
- * Which of the two alpha bits is set is decided by the source format, not by
- * the firmware's intent: a source that carries an alpha channel blends per
- * pixel (ALPHA_BLEND), one that does not blends by the constant in the
- * register (ALPHA_SEL), and the HAL sets neither when it means the layer to
- * be opaque. The register's ALPHA field is written in both cases, so reading
- * it when ALPHA_BLEND is what was meant would ignore the pixel.
+ * The alpha handed in comes from epic_layer_alpha(): ALPHA_SEL takes the
+ * register's constant, ALPHA_BLEND scales the source pixel's coverage by it,
+ * and with neither bit the pixel's own alpha is used -- which is 255 for the
+ * colour-only formats.
  */
 static void epic_composite(uint8_t *dst, unsigned o_format, unsigned format,
                            EpicPixel px, unsigned a)
@@ -353,13 +434,11 @@ static void epic_composite(uint8_t *dst, unsigned o_format, unsigned format,
  * up a scaled one. Here the frame lands at TL_POS plus the window's own
  * origin.
  *
- * The decoded pixels are ARGB8888 and their alpha is always applied, which is
- * not what the ALPHA_SEL/ALPHA_BLEND reading of the layer CFG would give: the
- * HAL passes EPIC_LAYER_OPAQUE for the blend and so leaves both bits clear
- * (bf0_hal_epic.c:3098). But the SDK's own example_ezip check expects the
- * decoded alpha to be blended in -- it compares against the image composited
- * onto the background by that alpha -- so the co-engine's pixels must carry
- * it into the blend whatever the CFG says.
+ * The decoded pixels are ARGB8888. The HAL passes EPIC_LAYER_OPAQUE for the
+ * blend and leaves both alpha bits clear (bf0_hal_epic.c:3098), so the CFG's
+ * alpha path leaves the decoded coverage alone. That is what the SDK's own
+ * example_ezip check expects: it compares against the image composited onto
+ * the background by that alpha.
  */
 static void epic_draw_coeng_ezip(SifliEpicState *s, const EpicLayer *l,
                                  uint8_t *canvas, unsigned cx0, unsigned cy0,
@@ -368,7 +447,11 @@ static void epic_draw_coeng_ezip(SifliEpicState *s, const EpicLayer *l,
                                  unsigned lx1, unsigned ly1)
 {
     SifliEzipFrame frame;
+    EpicLayerCfg lc;
     unsigned fx0, fy0, x0, y0, x1, y1, x, y;
+
+    s->variant->decode(s->reg[l->cfg_off / 4], s->reg[l->misc_off / 4],
+                       &lc);
 
     if (s->ezip == NULL || !sifli_ezip_coeng_frame(s->ezip, &frame)) {
         /*
@@ -402,8 +485,9 @@ static void epic_draw_coeng_ezip(SifliEpicState *s, const EpicLayer *l,
             const uint8_t *raw = row + (size_t)(x - fx0) * 4;
             uint8_t *dst = canvas + ((y - cy0) * cw + (x - cx0)) * dst_bpp;
             EpicPixel px = epic_decode_pixel(raw, EPIC_FMT_ARGB8888);
+            unsigned a = epic_layer_alpha(s, l, &lc, &px);
 
-            epic_composite(dst, o_format, EPIC_FMT_ARGB8888, px, px.a);
+            epic_composite(dst, o_format, EPIC_FMT_ARGB8888, px, a);
         }
     }
 }
@@ -637,7 +721,11 @@ static void epic_draw_coeng_ezip_scaled(SifliEpicState *s, const EpicLayer *l,
                                         unsigned lx1, unsigned ly1)
 {
     SifliEzipFrame frame;
+    EpicLayerCfg lc;
     unsigned x, y;
+
+    s->variant->decode(s->reg[l->cfg_off / 4], s->reg[l->misc_off / 4],
+                       &lc);
 
     if (s->ezip == NULL || !sifli_ezip_coeng_frame(s->ezip, &frame)) {
         /* Same report as the untransformed path: nothing to sample. */
@@ -654,7 +742,7 @@ static void epic_draw_coeng_ezip_scaled(SifliEpicState *s, const EpicLayer *l,
             uint8_t *dst;
             EpicPixel px;
             int32_t sx, sy;
-            unsigned fx, fy;
+            unsigned fx, fy, a;
 
             epic_vl_transform_apply(t, x, y, &sx, &sy);
             if (sx < (int32_t)frame.start_col ||
@@ -670,7 +758,8 @@ static void epic_draw_coeng_ezip_scaled(SifliEpicState *s, const EpicLayer *l,
             raw = frame.pixels + ((size_t)fy * frame.width + fx) * 4;
             dst = canvas + ((y - cy0) * cw + (x - cx0)) * dst_bpp;
             px = epic_decode_pixel(raw, EPIC_FMT_ARGB8888);
-            epic_composite(dst, o_format, EPIC_FMT_ARGB8888, px, px.a);
+            a = epic_layer_alpha(s, l, &lc, &px);
+            epic_composite(dst, o_format, EPIC_FMT_ARGB8888, px, a);
         }
     }
 }
@@ -678,22 +767,6 @@ static void epic_draw_coeng_ezip_scaled(SifliEpicState *s, const EpicLayer *l,
 /* ------------------------------------------------------------------ */
 /* Layer configuration.                                                */
 /* ------------------------------------------------------------------ */
-
-/*
- * What a layer's CFG says, plus the one thing that comes from the MISC_CFG
- * beside it. Both drawing paths read the same fields out of the same word, so
- * it is decoded once here rather than once per path.
- */
-typedef struct EpicLayerCfg {
-    unsigned format;        /* CFG.FORMAT, one of the EPIC_FMT_* */
-    unsigned src_bpp;       /* bytes per source pixel, from the format */
-    unsigned src_stride;    /* bytes per source row */
-    unsigned alpha;         /* CFG.ALPHA, the alpha to use when told to */
-    bool active;            /* CFG.ACTIVE: this layer is part of the job */
-    bool alpha_sel;         /* take the alpha from CFG rather than the pixel */
-    bool blend;             /* use the source pixel's own alpha */
-    bool mirrored;          /* MISC_CFG asks for a flip */
-} EpicLayerCfg;
 
 static void epic_layer_decode_52x(uint32_t cfg, uint32_t misc,
                                   EpicLayerCfg *out)
@@ -725,21 +798,6 @@ static void epic_layer_decode_56x(uint32_t cfg, uint32_t misc,
     out->blend = (cfg & EPIC_L_CFG56_ALPHA_BLEND) != 0;
     out->mirrored = (misc & EPIC_L_CFG56_MIRROR) != 0;
 }
-
-/*
- * One series' EPIC: how it reads a layer's configuration, and which layers it
- * has. The machine picks one by name, because the same binary carries both.
- *
- * The two decodes are written out rather than driven from a bitfield table.
- * There are twelve numbers between them; a table would be a dozen indices
- * serving a dozen lines, and these can be read against the SDK's own headers
- * -- where the fields are named the same way -- at a glance.
- */
-typedef struct SifliEpicVariant {
-    void (*decode)(uint32_t cfg, uint32_t misc, EpicLayerCfg *out);
-    const EpicLayer *layers;
-    unsigned num_layers;
-} SifliEpicVariant;
 
 static const SifliEpicVariant epic_variant_52x = {
     .decode = epic_layer_decode_52x,
@@ -806,9 +864,7 @@ static void epic_draw_layer_transformed(SifliEpicState *s, const EpicLayer *l,
 
     for (y = MAX(t.ly0, cy0); y <= MIN(ly1, cy0 + ch - 1); y++) {
         for (x = MAX(t.lx0, cx0); x <= MIN(lx1, cx0 + cw - 1); x++) {
-            int64_t addr;
             int32_t sx, sy;
-            uint8_t raw[4];
             EpicPixel px;
             uint8_t *dst;
             unsigned a;
@@ -824,21 +880,10 @@ static void epic_draw_layer_transformed(SifliEpicState *s, const EpicLayer *l,
                 continue;
             }
 
-            addr = (int64_t)src + (int64_t)sy * lc.src_stride +
-                   (int64_t)sx * lc.src_bpp;
-            if (addr < 0 || addr > UINT32_MAX ||
-                !epic_guest_read(addr, raw, lc.src_bpp)) {
+            if (!epic_read_pixel(src, lc.src_stride, sx, sy, lc.format, &px)) {
                 continue;
             }
-
-            px = epic_decode_pixel(raw, lc.format);
-            if (lc.alpha_sel) {
-                a = lc.alpha;
-            } else if (lc.blend) {
-                a = px.a;
-            } else {
-                a = 255;
-            }
+            a = epic_layer_alpha(s, l, &lc, &px);
 
             dst = canvas + ((y - cy0) * cw + (x - cx0)) * dst_bpp;
             epic_composite(dst, o_format, lc.format, px, a);
@@ -919,11 +964,9 @@ static void epic_draw_layer(SifliEpicState *s, const EpicLayer *l,
         return;
     }
 
-    if (lc.src_stride == 0) {
+    if (lc.src_stride == 0 && lc.format != EPIC_FMT_A8) {
         /*
-         * A stride of zero is not a stride the hardware can walk, and the
-         * HAL never leaves one behind. Without it every row would land on
-         * the first, so there is nothing useful to draw.
+         * Only the constant-colour MONO encoding (A8) uses zero stride.
          */
         qemu_log_mask(LOG_GUEST_ERROR,
                       "sifli-epic: %s is active with a zero row stride\n",
@@ -931,10 +974,11 @@ static void epic_draw_layer(SifliEpicState *s, const EpicLayer *l,
         return;
     }
     if (lc.format != EPIC_FMT_RGB565 && lc.format != EPIC_FMT_RGB888 &&
-        lc.format != EPIC_FMT_ARGB8888 && lc.format != EPIC_FMT_ARGB8565) {
+        lc.format != EPIC_FMT_ARGB8888 && lc.format != EPIC_FMT_ARGB8565 &&
+        lc.format != EPIC_FMT_A8 && lc.format != EPIC_FMT_A4 &&
+        lc.format != EPIC_FMT_A2) {
         /*
-         * A8/A4/A2/L8 want the colour coordinate engine, the palette or the
-         * mask registers, none of which are modelled.
+         * L8 needs the palette, which is not modelled.
          */
         qemu_log_mask(LOG_GUEST_ERROR,
                       "sifli-epic: %s uses source format %u, which is not "
@@ -956,25 +1000,15 @@ static void epic_draw_layer(SifliEpicState *s, const EpicLayer *l,
 
     for (y = MAX(ly0, cy0); y <= MIN(ly1, cy0 + ch - 1); y++) {
         for (x = MAX(lx0, cx0); x <= MIN(lx1, cx0 + cw - 1); x++) {
-            uint32_t src_addr = src + (y - ly0) * lc.src_stride +
-                                (x - lx0) * lc.src_bpp;
-            uint8_t raw[4];
             EpicPixel px;
             uint8_t *dst = canvas + ((y - cy0) * cw + (x - cx0)) * dst_bpp;
             unsigned a;
 
-            if (!epic_guest_read(src_addr, raw, lc.src_bpp)) {
+            if (!epic_read_pixel(src, lc.src_stride, x - lx0, y - ly0,
+                                 lc.format, &px)) {
                 continue;
             }
-            px = epic_decode_pixel(raw, lc.format);
-
-            if (lc.alpha_sel) {
-                a = lc.alpha;
-            } else if (lc.blend) {
-                a = px.a;
-            } else {
-                a = 255;
-            }
+            a = epic_layer_alpha(s, l, &lc, &px);
 
             epic_composite(dst, o_format, lc.format, px, a);
         }
