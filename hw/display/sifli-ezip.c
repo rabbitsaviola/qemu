@@ -549,6 +549,7 @@ fail:
     g_free(out->data);
     out->data = NULL;
     out->len = 0;
+    out->cap = 0;
     return false;
 }
 
