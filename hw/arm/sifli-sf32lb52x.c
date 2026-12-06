@@ -23,6 +23,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/error-report.h"
 #include "qapi/error.h"
 #include "qapi/visitor.h"
 #include "hw/boards.h"
@@ -60,9 +61,10 @@ struct Sifli52xMachineState {
 
     /*
      * MPI1's memory is NOR flash on some boards and PSRAM on others
-     * (BSP_MPI1_MODE). Both SDK acceptance boards use PSRAM: the code
-     * partition is copied there and executed at the MPI1 CBUS window, and
-     * the linker's PSRAM data is the same RAM seen through the SBUS window.
+     * (BSP_MPI1_MODE). The PSRAM boards execute from the MPI1 CBUS window
+     * with the linker's PSRAM data at the SBUS view of the same RAM; the
+     * NOR boards XIP from the window. n16r8 is neither: its MPI1 is PSRAM
+     * but the boot image is NOR on MPI2, so this only selects MPI1's type.
      */
     bool mpi1_psram;
 
@@ -198,6 +200,13 @@ static void sifli_set_ezip_tool(Object *obj, const char *value, Error **errp)
     s->ezip_tool = g_strdup(value);
 }
 
+/* Half-open ranges, used to keep the boot flash and MPI1 out of each other. */
+static bool sifli_ranges_overlap(uint64_t a, uint64_t alen,
+                                 uint64_t b, uint64_t blen)
+{
+    return a < b + blen && b < a + alen;
+}
+
 static void sifli_sf32lb52x_init(MachineState *machine)
 {
     Sifli52xMachineState *s = SIFLI_SF32LB52X_MACHINE(machine);
@@ -205,6 +214,10 @@ static void sifli_sf32lb52x_init(MachineState *machine)
     DeviceState *armv7m;
     /* Indexed by SF32LB52X_DMA_*, so the USARTs can find their controller. */
     DeviceState *dmas[SF32LB52X_DMA_2 + 1] = { NULL };
+    /* Is the boot code partition inside MPI1's CBUS window? */
+    bool boot_in_mpi1 = s->flash_base >= SF32LB52X_QSPI1_MEM_BASE &&
+                        s->flash_base < SF32LB52X_QSPI1_MEM_BASE +
+                                       SF32LB52X_QSPI1_WINDOW_SIZE;
     unsigned i;
 
     /*
@@ -217,12 +230,17 @@ static void sifli_sf32lb52x_init(MachineState *machine)
     /*
      * Memory.
      *
-     * MPI1's memory is PSRAM on the SDK acceptance boards (BSP_MPI1_MODE
-     * 2..6) and NOR flash on others. In PSRAM mode the boot image is copied
-     * there and executed at the CBUS window 0x1000_0000, while the linker's
-     * PSRAM data at 0x6000_0000 is the same RAM seen through the SBUS view.
-     * In NOR mode the CBUS window is read-only XIP and the PSRAM below is a
-     * separate part.
+     * MPI1 (QSPI1) and MPI2 (QSPI2) are separate CBUS windows, each with an
+     * SBUS view 0x5000_0000 above it. MPI1 is PSRAM on the SDK's 52x
+     * acceptance boards (BSP_MPI1_MODE 2..6) and NOR on others: its CBUS
+     * view stays at 0x1000_0000 and its SBUS view at 0x6000_0000, neither
+     * moves with flash-base.
+     *
+     * The boot image can be in either window. The a128r16 boards copy their
+     * code into MPI1 PSRAM and execute it at 0x1000_0000 (ptab exec: psram1);
+     * the n16r8 board boots NOR on MPI2 and links its code at 0x1202_0000
+     * (ptab: code partition at MPI2+0x20000). flash-base names that code
+     * partition, so PSRAM on MPI1 and NOR on MPI2 coexist.
      *
      * SRAM is sized to the part's real capacity (512K) rather than to the
      * 4M declared in the firmware's link.lds, so that running out of memory
@@ -232,6 +250,10 @@ static void sifli_sf32lb52x_init(MachineState *machine)
      * helpers call DEVICE(owner) to register RAM migration state, and a
      * MachineState is not a Device. hw/arm/mps2.c does the same.
      */
+    memory_region_init_ram(&s->psram, NULL, "sifli.psram",
+                           s->psram_size, &error_fatal);
+    memory_region_add_subregion(sysmem, SF32LB52X_PSRAM_BASE, &s->psram);
+
     if (s->mpi1_psram) {
         /*
          * PSRAM is plain RAM here. Bringing it up is the MPI's job -- read
@@ -241,41 +263,89 @@ static void sifli_sf32lb52x_init(MachineState *machine)
          * ordinary loads and stores. The firmware's LCD framebuffer lands
          * here too, at 0x60400000 on the a128r16 board.
          */
-        memory_region_init_ram(&s->psram, NULL, "sifli.psram",
-                               s->psram_size, &error_fatal);
-        memory_region_add_subregion(sysmem, SF32LB52X_PSRAM_BASE, &s->psram);
+        memory_region_init_alias(&s->psram_cbus, NULL, "sifli.psram-cbus",
+                                 &s->psram, 0,
+                                 MIN(s->psram_size,
+                                     (uint32_t)SF32LB52X_QSPI1_WINDOW_SIZE));
+        memory_region_add_subregion(sysmem, SF32LB52X_QSPI1_MEM_BASE,
+                                    &s->psram_cbus);
+    }
+
+    if (boot_in_mpi1) {
+        if (!s->mpi1_psram) {
+            /*
+             * MPI1 is the boot NOR: read-only XIP at the code partition.
+             * The SBUS alias covers the board's 4 MB code partition --
+             * psram_data starts at PSRAM+4 MB (the a128r16 ptab), so the
+             * alias shadows only that unused prefix of the PSRAM region.
+             */
+            memory_region_init_rom(&s->flash, NULL, "sifli.flash",
+                                   s->flash_size, &error_fatal);
+            memory_region_add_subregion(sysmem, s->flash_base, &s->flash);
+
+            memory_region_init_alias(&s->flash_sbus, NULL, "sifli.flash-sbus",
+                                     &s->flash, 0,
+                                     MIN(s->flash_size,
+                                         SIFLI_SBUS_FLASH_ALIAS_SIZE));
+            memory_region_add_subregion_overlap(sysmem,
+                                                s->flash_base +
+                                                SIFLI_SBUS_OFFSET,
+                                                &s->flash_sbus, 1);
+        } else {
+            /*
+             * The boot image runs in the PSRAM's CBUS view, which covers
+             * the PSRAM rather than the whole MPI1 window. A code partition
+             * past its end would load nowhere and reset into zeros.
+             */
+            uint64_t cbus_end = SF32LB52X_QSPI1_MEM_BASE +
+                MIN(s->psram_size, (uint32_t)SF32LB52X_QSPI1_WINDOW_SIZE);
+
+            if (s->flash_base >= cbus_end) {
+                error_report("flash-base 0x%08x is past the PSRAM's CBUS "
+                             "view, which ends at 0x%08llx", s->flash_base,
+                             (unsigned long long)cbus_end);
+                exit(1);
+            }
+        }
+    } else {
+        uint64_t alias = (uint64_t)s->flash_base + SIFLI_SBUS_OFFSET;
 
         /*
-         * The MPI1 CBUS window is another view of that same PSRAM, so code
-         * linked at 0x1000_0000 and data linked at 0x6000_0000 resolve to
-         * one memory, as on the board.
+         * A boot flash in another MPI window, e.g. the n16r8's MPI2 NOR.
+         * MPI1 has to stay PSRAM: with mpi1-psram=off the MPI1 window is the
+         * boot flash itself, and there is no second window to put it in.
          */
-        memory_region_init_alias(&s->psram_cbus, NULL, "sifli.psram-cbus",
-                                 &s->psram, 0, s->psram_size);
-        memory_region_add_subregion(sysmem, s->flash_base, &s->psram_cbus);
-    } else {
+        if (!s->mpi1_psram) {
+            error_report("flash-base 0x%08x is outside the MPI1 window, but "
+                         "mpi1-psram=off makes MPI1 the boot flash",
+                         s->flash_base);
+            exit(1);
+        }
+        if ((uint64_t)s->flash_base + s->flash_size > UINT32_MAX ||
+            sifli_ranges_overlap(s->flash_base, s->flash_size,
+                                 SF32LB52X_QSPI1_MEM_BASE,
+                                 SF32LB52X_QSPI1_WINDOW_SIZE)) {
+            error_report("flash-base 0x%08x with flash-size 0x%08x overlaps "
+                         "the MPI1 CBUS window", s->flash_base,
+                         s->flash_size);
+            exit(1);
+        }
+        if (alias + s->flash_size > UINT32_MAX ||
+            sifli_ranges_overlap(alias, s->flash_size,
+                                 SF32LB52X_PSRAM_BASE, s->psram_size)) {
+            error_report("the SBUS alias of flash-base 0x%08x (0x%08llx) "
+                         "overlaps the MPI1 PSRAM", s->flash_base,
+                         (unsigned long long)alias);
+            exit(1);
+        }
+
         memory_region_init_rom(&s->flash, NULL, "sifli.flash",
                                s->flash_size, &error_fatal);
         memory_region_add_subregion(sysmem, s->flash_base, &s->flash);
 
-        memory_region_init_ram(&s->psram, NULL, "sifli.psram",
-                               s->psram_size, &error_fatal);
-        memory_region_add_subregion(sysmem, SF32LB52X_PSRAM_BASE, &s->psram);
-
-        /*
-         * The SBUS alias of the same flash. It covers the board's 4 MB code
-         * partition: psram_data starts at PSRAM+4 MB (the a128r16 ptab), so
-         * the alias shadows only that unused prefix of the PSRAM region.
-         * The MPI1 window itself is 32 MB; the code image is the only thing
-         * EZIP/LCDC read through the alias.
-         */
         memory_region_init_alias(&s->flash_sbus, NULL, "sifli.flash-sbus",
-                                 &s->flash, 0,
-                                 MIN(s->flash_size,
-                                     SIFLI_SBUS_FLASH_ALIAS_SIZE));
-        memory_region_add_subregion_overlap(sysmem,
-                                            s->flash_base + SIFLI_SBUS_OFFSET,
-                                            &s->flash_sbus, 1);
+                                 &s->flash, 0, s->flash_size);
+        memory_region_add_subregion(sysmem, alias, &s->flash_sbus);
     }
 
     memory_region_init_ram(&s->sram, NULL, "sifli.sram",
@@ -616,11 +686,16 @@ static void sifli_sf32lb52x_init(MachineState *machine)
      *
      * This also registers the CPU's system reset handler; every M-profile
      * board must call it (see the comment in hw/arm/armv7m.c).
+     *
+     * A raw image lands at flash-base; an ELF at its own link addresses.
+     * When the boot image runs in MPI1 PSRAM the cap is the PSRAM, otherwise
+     * it is the flash window.
      */
     armv7m_load_kernel(s->armv7m.cpu, machine->kernel_filename,
                        s->flash_base,
-                       s->mpi1_psram ? MIN(s->flash_size, s->psram_size)
-                                     : s->flash_size);
+                       boot_in_mpi1 && s->mpi1_psram
+                           ? MIN(s->flash_size, s->psram_size)
+                           : s->flash_size);
 }
 
 static void sifli_sf32lb52x_class_init(ObjectClass *oc, const void *data)
@@ -648,23 +723,24 @@ static void sifli_sf32lb52x_class_init(ObjectClass *oc, const void *data)
                               sifli_get_flash_base, sifli_set_flash_base,
                               NULL, NULL);
     object_class_property_set_description(oc, "flash-base",
-        "Base address of the boot memory's MPI1 CBUS window");
+        "Base address of the boot image's code partition: its vector table, "
+        "load address and, for a NOR boot, the XIP window");
 
     object_class_property_add(oc, "flash-size", "uint32",
                               sifli_get_flash_size, sifli_set_flash_size,
                               NULL, NULL);
     object_class_property_set_description(oc, "flash-size",
-        "Size of the boot flash XIP window in bytes "
-        "(NOR mode; PSRAM mode only caps the loaded image)");
+        "Size of the boot flash window in bytes "
+        "(in MPI1 PSRAM mode it only caps the loaded image)");
 
     object_class_property_add_bool(oc, "mpi1-psram",
                                    sifli_get_mpi1_psram,
                                    sifli_set_mpi1_psram);
     object_class_property_set_description(oc, "mpi1-psram",
-        "Model MPI1 as PSRAM: the boot image is copied to and executed from "
-        "the CBUS window at flash-base, and the same RAM is the SBUS view at "
-        "0x6000_0000. Off models a read-only NOR XIP window with separate "
-        "PSRAM. Default on, matching the SDK's 52x boards.");
+        "Model MPI1 as PSRAM: one RAM at the CBUS window 0x1000_0000 and the "
+        "SBUS view 0x6000_0000. Off models MPI1 as a read-only NOR XIP "
+        "window, which then has to be the boot flash. Default on, matching "
+        "the SDK's 52x acceptance boards (BSP_MPI1_MODE 2..6).");
 
     object_class_property_add(oc, "psram-size", "uint32",
                               sifli_get_psram_size, sifli_set_psram_size,

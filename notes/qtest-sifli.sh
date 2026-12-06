@@ -547,6 +547,74 @@ check 0x88776655 "52x NOR EZIP 解 flash：次 4 字节"
 check 0xccbbaa99 "52x NOR EZIP 解 flash：末 4 字节"
 check 0x76325413 "52x NOR 别名是只读的（写 0x60000000 被丢弃）"
 check 0x5a5a5a5a "52x NOR 模式下 0x60400000 仍是 PSRAM"
+
+# 52x MPI1 PSRAM + MPI2 NOR（n16r8 的布局）：代码分区在 MPI2 offset 0x20000，
+# PSRAM 仍在 MPI1。flash-base 只挪 flash 窗口，MPI1 的 CBUS 视图固定在
+# 0x10000000；-kernel 的裸镜像落在 flash-base，所以流从 0x12020000 读。
+f=$(mktemp)
+printf '\x13\x54\x32\x76\x09\x4d\x2b\xef\x98\xb9\x6a\xf7\x19\x00' > "$f"
+out7e=$(printf '%s\n' \
+    'readl 0x12020000' \
+    'readl 0x62020000' \
+    'writel 0x10000000 0x13572468' \
+    'readl 0x10000000' \
+    'writel 0x10000000 0xdeadbeef' \
+    'readl 0x60000000' \
+    'writel 0x50006018 0x00030000' \
+    'writel 0x50006008 0x20002000' \
+    'writel 0x50006004 0x62020000' \
+    'writel 0x5000600c 0x00000003' \
+    'writel 0x50006000 0x00000001' \
+    'readl 0x20002000' \
+    'readl 0x20002004' \
+    'readl 0x20002008' \
+    'writel 0x107ffffc 0xcafef00d' \
+    'readl 0x607ffffc' \
+    'readl 0xE000ED08' \
+    | qtest_run "$QTEST_TIMEOUT" \
+          "sf32lb52x,flash-base=0x12020000,flash-size=0x700000,psram-size=0x800000" \
+          -display none -serial none -accel qtest -kernel "$f")
+rm -f "$f"
+vals=$(echo "$out7e" | grep '^OK 0x')
+i=0
+check 0x76325413 "52x+MPI2 NOR：代码分区 CBUS 0x12020000"
+check 0x76325413 "52x+MPI2 NOR：代码分区 SBUS 0x62020000"
+check 0x13572468 "52x+MPI2 NOR：0x10000000 是可写的 PSRAM CBUS 视图"
+check 0xdeadbeef "52x+MPI2 NOR：写 PSRAM CBUS，SBUS 立即可见"
+check 0x44332211 "52x+MPI2 NOR：EZIP 用 SBUS 地址解 flash：前 4 字节"
+check 0x88776655 "52x+MPI2 NOR：EZIP 用 SBUS 地址解 flash：次 4 字节"
+check 0xccbbaa99 "52x+MPI2 NOR：EZIP 用 SBUS 地址解 flash：末 4 字节"
+check 0xcafef00d "52x+MPI2 NOR：PSRAM CBUS 视图覆盖到 8 MB（0x107ffffc）"
+check 0x12020000 "52x+MPI2 NOR：VTOR 指向 flash-base"
+
+# PSRAM 比 MPI1 窗口（32 MB）大时，CBUS 视图必须停在窗口末尾。写 PSRAM
+# SBUS 的第 32 MB，0x12000000 必须读不到——否则别名会盖住 MPI2 窗口。
+out7e=$(printf '%s\n' \
+    'writel 0x62000000 0xdeadbeef' \
+    'readl 0x62000000' \
+    'readl 0x12000000' \
+    | qtest_run "$QTEST_TIMEOUT" "sf32lb52x,psram-size=0x3000000" \
+          -display none -serial none -accel qtest)
+vals=$(echo "$out7e" | grep '^OK 0x')
+i=0
+check 0xdeadbeef "52x：PSRAM SBUS 第 32 MB 写得进（0x62000000）"
+check 0          "52x：PSRAM CBUS 视图在 MPI1 窗口末尾截止（0x12000000）"
+
+# 裸镜像的装载上限只由 flash 窗口决定。flash 落在 MPI1 之外时，PSRAM 再小也
+# 不能截断它——用 MIN(flash-size, psram-size) 会把这份 1.5 MB 的镜像砍到 1 MB，
+# 甚至拒绝装载。镜像在 0x140000 处放一个标记，读回地址是 flash-base+0x140000。
+f=$(mktemp)
+truncate -s $((0x180000)) "$f"
+printf '\x67\x45\x23\x01' | dd of="$f" bs=1 seek=$((0x140000)) conv=notrunc 2>/dev/null
+out7e=$(printf '%s\n' 'readl 0x12160000' \
+    | qtest_run "$QTEST_TIMEOUT" \
+          "sf32lb52x,flash-base=0x12020000,flash-size=0x700000,psram-size=0x100000" \
+          -display none -serial none -accel qtest -kernel "$f")
+rm -f "$f"
+vals=$(echo "$out7e" | grep '^OK 0x')
+i=0
+check 0x01234567 "52x+MPI2 NOR：裸镜像不受 PSRAM 大小截断"
+
 vals=$saved_vals
 i=$saved_i
 

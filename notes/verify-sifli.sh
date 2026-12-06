@@ -11,6 +11,7 @@
 #   SIFLI_QEMU_SRC    源码树   （默认脚本所在仓库）
 #   SIFLI_QEMU_BUILD  构建目录 （默认 ~/build-sifli）
 #   SIFLI_REAL_FW     真实板子固件；传 "-" 跳过那一项
+#   SIFLI_N16R8_FW    n16r8（代码在 MPI2 NOR）固件；传 "-" 跳过那一项
 #   SIFLI_EZIP_FW     例程固件；传 "-" 跳过那一项
 #   SIFLI_EZIP_TOOL   宿主的 ezip 解码器（私有格式要用）
 #   SIFLI_EPIC_FW     EPIC 例程固件；传 "-" 跳过那一项
@@ -134,6 +135,68 @@ if [ -x "$BUILD/qemu-system-arm" ]; then
         fail "flash-base=$bad"
     else
         pass "56x 只拒绝 MPI1 PSRAM 的影子区（开区间 0x0f000000–0x10800000）"
+    fi
+    rm -f "$err"
+fi
+
+# 52x: MPI1 PSRAM and a NOR boot flash are separate MPI windows, so flash-base
+# may name a code partition outside MPI1 (n16r8: MPI2+0x20000) while 0x10000000
+# stays the PSRAM's CBUS view. The two regions must not overlap, the flash's
+# SBUS alias must not land inside the PSRAM's SBUS view, and a PSRAM-boot
+# partition must stay inside the CBUS view. Reject each conflict, then check
+# the accepted layout maps both windows.
+if [ -x "$BUILD/qemu-system-arm" ]; then
+    err=$(mktemp)
+    bad=""
+    # 每种冲突必须由它自己的那条检查拒绝。只匹配 "flash-base" 不够：flash 压到
+    # MPI1 窗口时，SBUS 别名必然也压到 PSRAM，后一条检查会替前一条顶包。
+    while IFS='|' read -r args want; do
+        timeout 5 "$BUILD/qemu-system-arm" -M sf32lb52x,$args \
+            -accel qtest -display none -serial none -qtest stdio \
+            </dev/null >/dev/null 2>"$err"
+        rc=$?
+        if [ "$rc" -eq 124 ]; then
+            bad="$bad$args 没被拒绝（qemu 一直跑着）; "
+        elif ! grep -qF "$want" "$err"; then
+            bad="$bad$args 退出 $rc，没报 “$want”：$(tail -1 "$err"); "
+        fi
+    done <<'EOF'
+mpi1-psram=off,flash-base=0x12020000|outside the MPI1 window
+flash-base=0x0f000000,flash-size=0x2000000|overlaps the MPI1 CBUS window
+flash-base=0x12020000,flash-size=0x700000,psram-size=0x3000000|overlaps the MPI1 PSRAM
+flash-base=0x11000000|past the PSRAM's CBUS view
+EOF
+    if [ -z "$bad" ]; then
+        # 0x11000000 在 MPI1 窗口内但在 16 MB PSRAM 的 CBUS 视图之外；如果窗口
+        # 常量被改小，这里会被当成 MPI1 之外的 flash，mpi1-psram=off 就会报错。
+        timeout 5 "$BUILD/qemu-system-arm" \
+            -M sf32lb52x,mpi1-psram=off,flash-base=0x11000000,flash-size=0x1000000 \
+            -accel qtest -display none -serial none -qtest stdio \
+            </dev/null >/dev/null 2>"$err"
+        rc=$?
+        if [ "$rc" -ne 124 ]; then
+            bad="flash-base=0x11000000 没被当成 MPI1 窗口内（窗口常量不对？）：$(tail -1 "$err")"
+        fi
+    fi
+    if [ -z "$bad" ]; then
+        f=$(mktemp)
+        printf '\x44\x33\x22\x11' > "$f"
+        probe=$(printf 'writel 0x60000000 0xdeadbeef\nreadl 0x12020000\nreadl 0x62020000\nreadl 0x10000000\n' | \
+            timeout 5 "$BUILD/qemu-system-arm" \
+                -M sf32lb52x,flash-base=0x12020000,flash-size=0x700000,psram-size=0x800000 \
+                -accel qtest -display none -serial none -qtest stdio \
+                -kernel "$f" 2>/dev/null)
+        rm -f "$f"
+        got=$(printf '%s\n' "$probe" | grep '^OK 0x' \
+              | sed 's/^OK 0x0*//' | tr '\n' ' ')
+        if [ "$got" != "11223344 11223344 deadbeef " ]; then
+            bad="MPI2 代码分区和 MPI1 PSRAM 的视图不对（读到：${got:-无}）"
+        fi
+    fi
+    if [ -n "$bad" ]; then
+        fail "52x 启动参数：$bad"
+    else
+        pass "52x MPI1 PSRAM 与 MPI2 NOR 同时映射，冲突组合被拒绝"
     fi
     rm -f "$err"
 fi
@@ -565,16 +628,27 @@ echo
 # 要经 USART 的 dma-rx 请求线、DMA 通道、再由 IDLE 中断反推长度，才能到 shell。
 # 这条链上任何一环断了，提示符照样打得出来，只是敲什么都没反应。
 #
+# 两块板子跑同一个例程，差别只在链接地址：a128r16 把代码拷进 MPI1 PSRAM
+# 执行（flash-base 默认 0x10000000），n16r8 直接在 MPI2 NOR 上 XIP
+# （flash-base=0x12020000）。后者是 MPI1 PSRAM 与 MPI2 NOR 分离映射的实机验收，
+# qtest 只能证明地址空间，证明不了 CPU 真的从那里取向量起跑。
+#
 # 固件用 scons 构建：
 #   cd <SDK>/example/get-started/hello_world/rtt/project
 #   scons --board=sf32lb52-lcd_a128r16_hcpu -j8
-echo "[9] 真实板子固件（sf32lb52-lcd_a128r16 hello_world）"
-REAL_FW=${SIFLI_REAL_FW:-/mnt/e/code2/SiFli-SDK/example/get-started/hello_world/rtt/project/build_sf32lb52-lcd_a128r16_hcpu/main.elf}
-if [ "$REAL_FW" = "-" ]; then
-    skip "按要求跳过"
-elif [ ! -f "$REAL_FW" ]; then
-    skip "固件不存在，先用 scons 构建：$REAL_FW"
-else
+#   scons --board=sf32lb52-lcd_n16r8_hcpu -j8
+boot_hello_fw() {
+    local machine=$1 fw=$2 label=$3
+    local fifo log qpid out missing
+
+    if [ "$fw" = "-" ]; then
+        skip "${label:+$label }按要求跳过"
+        return
+    elif [ ! -f "$fw" ]; then
+        skip "${label:+$label }固件不存在，先用 scons 构建：$fw"
+        return
+    fi
+
     # 不带 -semihosting：固件必须走真实的 HAL UART 驱动，走我们的 USART 模型，
     # 输出经 chardev 到 stdout。带了 -semihosting 就等于绕开了要验的东西。
     #
@@ -592,9 +666,9 @@ else
     # 写端就没全关。全关掉的话 QEMU 会从 stdin 读到 EOF、把串口关掉，之后
     # 再往里写就没人接了。
     exec 3<>"$fifo"
-    timeout 60 "$BUILD/qemu-system-arm" -M sf32lb52x \
+    timeout 60 "$BUILD/qemu-system-arm" -M "$machine" \
         -display none -serial stdio -monitor none \
-        -kernel "$REAL_FW" < "$fifo" > "$log" 2>&1 &
+        -kernel "$fw" < "$fifo" > "$log" 2>&1 &
     qpid=$!
 
     # 600 × 0.1s，和上面那个 timeout 对齐
@@ -628,12 +702,22 @@ else
     echo "$out" | grep -q "RT-Thread shell commands:" \
         || missing="$missing 敲 help 的回应（收通路没通）"
     if [ -z "$missing" ]; then
-        pass "启动到 main()，msh 提示符接受输入并回 help 的命令表"
+        pass "${label:+$label }启动到 main()，msh 提示符接受输入并回 help 的命令表"
     else
-        fail "没看到：$missing。最后几行："
+        fail "${label:+$label }没看到：$missing。最后几行："
         echo "$out" | tail -6 | sed 's/^/         /'
     fi
-fi
+}
+
+echo "[9] 真实板子固件（sf32lb52-lcd_a128r16 hello_world）"
+REAL_FW=${SIFLI_REAL_FW:-/mnt/e/code2/SiFli-SDK/example/get-started/hello_world/rtt/project/build_sf32lb52-lcd_a128r16_hcpu/main.elf}
+boot_hello_fw sf32lb52x "$REAL_FW" ""
+echo
+
+echo "[9b] 真实板子固件（sf32lb52-lcd_n16r8 hello_world，代码在 MPI2 NOR）"
+N16R8_FW=${SIFLI_N16R8_FW:-$HOME/code/sifli-sdk/example/get-started/hello_world/rtt/project/build_sf32lb52-lcd_n16r8_hcpu/main.elf}
+boot_hello_fw "sf32lb52x,flash-base=0x12020000,flash-size=0x700000,psram-size=0x800000" \
+    "$N16R8_FW" "n16r8"
 echo
 
 # ---------------------------------------------------- 10. 真实板子固件：EZIP

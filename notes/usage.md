@@ -34,14 +34,25 @@ $QEMU -M sf32lb56x -serial stdio -display sdl \
 
 | 属性 | sf32lb52x | sf32lb56x | 说明 |
 |---|---|---|---|
-| `flash-base` | `0x10000000` | `0x14000000` | 启动存储基址 |
-| `flash-size` | 32 MiB | 16 MiB | XIP 窗口大小 |
+| `flash-base` | `0x10000000` | `0x14000000` | 启动代码分区的基址（向量表、加载地址） |
+| `flash-size` | 32 MiB | 16 MiB | 启动 flash 窗口大小 |
 | `psram-size` | 16 MiB | 8 MiB | MPI1 PSRAM 大小 |
 | `mpi1-psram` | on | — | 52x 专有；`off` 把 MPI1 换成只读 NOR |
 | `ezip-tool` | 无默认 | 无默认 | `ezip_linux` 路径，私有 EZIP 格式才需要 |
 
-52x 默认把 MPI1 当 PSRAM：`flash-base` 同时是 CBUS 和 SBUS（`+0x5000_0000`）
-视图；`mpi1-psram=off` 时换成 NOR XIP，PSRAM 是另一块。
+52x 的 MPI1 和 MPI2 是独立的 CBUS 窗口，各有自己的 SBUS 视图（`+0x5000_0000`）。
+MPI1 PSRAM 的 CBUS 视图固定在 `0x1000_0000`、SBUS 视图在 `0x6000_0000`，不随
+`flash-base` 移动；`flash-base` 只命名启动代码分区，可以在 MPI1（验收板把代码
+拷进 PSRAM，默认 `0x10000000`），也可以在其他 MPI 窗口——`n16r8` 的 NOR 在
+MPI2，代码链接在 `0x1202_0000`：
+
+```bash
+-M sf32lb52x,flash-base=0x12020000,flash-size=0x700000,psram-size=0x800000
+```
+
+`mpi1-psram=off` 表示 MPI1 窗口里是只读 NOR，这时它必须就是启动 flash；把一个
+MPI1 之外的 `flash-base` 和它一起用会在启动时报错。flash 的 CBUS 段压进 MPI1
+窗口、或它的 SBUS 别名落进 PSRAM 视图，也会在启动前被拒绝。
 
 56x 的 PSRAM 固定在 MPI1，flash 在 MPI3（`0x1400_0000`，SBUS 别名
 `0x6400_0000`）。`flash-base` 落进

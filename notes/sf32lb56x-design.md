@@ -295,7 +295,7 @@ machine type 名 `sf32lb56x`。
 ## 验证
 
 1. **52x 回归必须原样通过。** EPIC 的 decode 重构动的是共享代码，
-   `notes/verify-sifli.sh` 十四项 + `notes/qtest-sifli.sh` + `notes/realboard/run.sh`
+   `notes/verify-sifli.sh` 十五项 + `notes/qtest-sifli.sh` + `notes/realboard/run.sh`
    三个 EPIC 场景全要过。**这一步单独提交**（纯重构，52x 行为不变）。
 2. **56x qtest**：把 `notes/qtest-sifli.sh` 参数化（machine 名 + 地址表），不要
    新开一份会各自腐烂的脚本。

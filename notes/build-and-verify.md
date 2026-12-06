@@ -10,7 +10,7 @@
 | 文件 | 用途 |
 |---|---|
 | `build-sifli.sh` | 本地构建（configure 过就跳过，日常只跑 ninja） |
-| `verify-sifli.sh` | 一条命令跑完十四项检查，退出码可直接进 CI |
+| `verify-sifli.sh` | 一条命令跑完十五项检查，退出码可直接进 CI |
 | `qtest-sifli.sh` | 单独验外设写路径，被 verify 的第 7 项调用 |
 | `qtest-touch.py` | `qtest-sifli.sh` 的第 [17] 项：触控链，要 qtest 和 QMP 交错 |
 | `peripherals.md` | 外设模型是怎么设计的、怎么加新的 |
@@ -650,12 +650,19 @@ ERROR: space prohibited after that '&' (ctx:WxW)
 ### ⑤ 属性生效
 
 ```bash
-# 默认 0x10000000；显式给 QSPI2 的基址会 fault（固件按 0x10000000 链接，取不到向量表）
-./qemu-system-arm -M sf32lb52x,flash-base=0x12000000 -nographic -kernel <fw.elf>
+# 默认 0x10000000：验收板把代码拷进 MPI1 PSRAM，在 CBUS 视图上执行
+./qemu-system-arm -M sf32lb52x -nographic -kernel <a128r16 fw.elf>
+# MPI2 NOR 启动（n16r8）：代码链接在 0x12020000，MPI1 仍是 PSRAM
+./qemu-system-arm -M sf32lb52x,flash-base=0x12020000,flash-size=0x700000,psram-size=0x800000 \
+    -nographic -kernel <n16r8 fw.elf>
 ./qemu-system-arm -M sf32lb52x,flash-size=0x800000 -nographic -kernel <fw.elf>
 # MPI1 接 NOR（只读 XIP）而不是验收板的 PSRAM 时
 ./qemu-system-arm -M sf32lb52x,mpi1-psram=off -nographic -kernel <fw.elf>
 ```
+
+n16r8 这条路径用 SDK 的 `example/get-started/hello_world/rtt`（`sf32lb52-lcd_n16r8`
+构建）验过：串口打印 `Hello world3!` 并进 `msh />`。它是 verify 的第 9b 项，
+固件路径由 `SIFLI_N16R8_FW` 指定（默认 `~/code/sifli-sdk` 下的构建目录）。
 
 ### ⑥ 提交完整性
 
@@ -706,12 +713,12 @@ qtest 全套约 5 秒。QEMU 的 qtest 会话不认 `quit`：命令跑完后进�
 带 ezip-tool 的会话上要 25 秒才退）。`SIFLI_QTEST_TIMEOUT` /
 `SIFLI_QTEST_TOOL_TIMEOUT`（默认 1/30 秒）只是模型挂死时的兜底，不要改回 30/90 秒。
 
-十四项检查，全部通过退出码 0，可直接进 CI：
+十五项检查，全部通过退出码 0，可直接进 CI：
 
 | # | 检查 | 性质 |
 |---|---|---|
 | 1 | 两个二进制都编出来了 | |
-| 2 | 两个二进制里 `-M help` 都能看到 sf32lb52x、sf32lb56x；56x 拒绝 `flash-base=0x10000000` | |
+| 2 | 两个二进制里 `-M help` 都能看到 sf32lb52x、sf32lb56x；56x 拒绝 `flash-base=0x10000000`；52x 拒绝 MPI1 之外的 flash 与 `mpi1-psram=off` 同用、flash 压进 MPI1、SBUS 别名压 PSRAM、基址超出 PSRAM 的 CBUS 视图，并验证 MPI2 NOR 与 MPI1 PSRAM 同时映射 | |
 | 3 | checkpatch 0 errors 0 warnings | |
 | 4 | 工作区行尾是 LF（不是 CRLF） | |
 | 5 | 提交带 Signed-off-by 且与 author 一致 | |
@@ -719,6 +726,7 @@ qtest 全套约 5 秒。QEMU 的 qtest 会话不认 `quit`：命令跑完后进�
 | 7 | 外设写路径（qtest） | 结构性 |
 | 8 | 画面真的出去了（写显存 + screendump 解像素） | 结构性 |
 | **9** | **真实板子固件跑到 `main()` 和 msh 提示符** | **真正的验收** |
+| **9b** | **n16r8 固件（代码在 MPI2 NOR）同样跑到 `main()` 和 msh** | **真正的验收** |
 | 10 | EZIP 例程四条解码与资产逐字节一致 | 结果正确性 |
 | 11 | EPIC 例程混合出来的像素对 | 结果正确性 |
 | 12 | 56x EPIC 例程：ramless DPI 帧画到屏上，像素对 | 结果正确性 |
@@ -729,6 +737,9 @@ qtest 全套约 5 秒。QEMU 的 qtest 会话不认 `quit`：命令跑完后进�
 **模型写错了照样能过**——`peripherals.md` §12.2 那个 DWT 映射错位的坑就骗过了
 它们全部。只有 SDK 原样构建的真实板子固件、一行不改地跑到 `main()`，才能证明
 整个 HAL 真的在模型上跑起来了——时钟树、电源、RTC、MPI、音频、控制台，整条链路。
+第 9b 项换 n16r8 再跑一遍：它的代码分区在 MPI2 NOR，CPU 必须从 `flash-base`
+取向量，MPI1 的 PSRAM 必须照常可写——qtest 只证明地址空间，证明不了复位后
+真的从那里起跑。
 第 10–14 项再用例程自带的结果验一遍**算得对不对**。第 12 项另外盖住 56x 独有的
 ramless DPI 帧路径：PTC1 不报帧完成中断的话，固件的 `draw_core()` 会超时断言。
 第 13 项用 `rt_tick` 的墙钟速率钉住 56x 的两条 tick 时钟路径。第 14 项（触控）

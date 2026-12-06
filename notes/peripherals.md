@@ -772,21 +772,26 @@ HAL 还把 `|sin|`/`|cos|` 强行放进 `VL_MISC_CFG` 的 `SIN_FORCE_VALUE`/
 
 **MPI1 本身可能是 flash，也可能是 PSRAM。** 板子的 `BSP_MPI1_MODE`（NOR /
 NAND / PSRAM / OPSRAM / HPSRAM / LEGACY / HYPERBUS）决定 0x1000_0000 这块
-CBUS 窗口后面接的是什么。两块 52x 验收板（a128r16 的 MPI1 是 HYPERBUS
-PSRAM，n16r8 是 OPSRAM）都是 PSRAM，而且 ptab 的代码分区写着
-`exec: {region: psram1}`：启动时把代码从 NAND/NOR 拷到 PSRAM，在 **CBUS
-0x1000_0000** 执行；链接脚本的 PSRAM 数据在 **SBUS 0x6040_0000**。所以
-machine 默认把 MPI1 当 RAM（`mpi1-psram`，默认 on），0x1000_0000 和
-0x6000_0000 是同一块 PSRAM；NOR-XIP 的板子用 `mpi1-psram=off` 换成只读
-flash。
+CBUS 窗口后面接的是什么。a128r16 的 MPI1 是 HYPERBUS PSRAM，ptab 的代码分区
+写着 `exec: {region: psram1}`：启动时把代码从 NAND/NOR 拷到 PSRAM，在 **CBUS
+0x1000_0000** 执行；链接脚本的 PSRAM 数据在 **SBUS 0x6040_0000**。n16r8 的
+MPI1 是 OPSRAM，但代码分区在 MPI2 的 NOR 上 XIP（见下一段）。所以 machine
+默认把 MPI1 当 RAM（`mpi1-psram`，默认 on），0x1000_0000 和 0x6000_0000 是
+同一块 PSRAM；MPI1 是 NOR 的板子用 `mpi1-psram=off` 换成只读 flash。
+
+**MPI1 和 MPI2 是独立窗口，启动代码不一定在 MPI1。** n16r8 的 NOR 挂在 MPI2，
+ptab 把代码分区放在 `MPI2+0x20000`（`0x1202_0000`），MPI1 仍然是 8 MB PSRAM。
+所以 `flash-base` 命名的是启动代码分区（向量表和加载地址），不是“MPI1 窗口
+基址”；MPI1 的 CBUS 视图永远是 `0x1000_0000`，不随 `flash-base` 移动。
 
 模型侧只有 `memory_region_init_ram()`。把它拉起来是 MPI 的事（读延迟、写延迟、
 QSPI 模式），HAL 问的那些寄存器 RCC/MPI 那几张表已经在答了；固件认为它起来了
 之后，对这块内存做的事就是普通的 load/store。
 
-**`hello_world` 的数据区用不到它**：它的 `.RW_PSRAM_NON_RET` 段长度是 0，所以
-第 9 项检查没往 PSRAM 数据区放东西；但代码本身就在 MPI1 PSRAM 里执行（ptab 的
-`exec: {region: psram1}`），这也是 machine 默认 `mpi1-psram=on` 的原因。`example/rt_driver` 和 `example/hal/epic` 才是真往里放东西的
+**`hello_world`（a128r16 那份）的数据区用不到它**：它的 `.RW_PSRAM_NON_RET`
+段长度是 0，所以第 9 项检查没往 PSRAM 数据区放东西；但代码本身就在 MPI1
+PSRAM 里执行（ptab 的 `exec: {region: psram1}`），这也是 machine 默认
+`mpi1-psram=on` 的原因。`example/rt_driver` 和 `example/hal/epic` 才是真往里放东西的
 （EPIC 的 0x868a0 字节三个 buffer；rt_driver 的 351000 字节显存 = 390×450×2，
 RGB565），加 PSRAM 就是为了让它们能跑。
 
@@ -813,15 +818,20 @@ PSRAM 指针不加，`AHB_MEM` 更是根本不走这个宏。
 |---|---|---|
 | 52x MPI1 PSRAM（默认） | 0x1000_0000 | `[0x6000_0000, 0x6100_0000)`，16 MB，同一块 RAM |
 | 52x MPI1 NOR（`mpi1-psram=off`） | 0x1000_0000 | `[0x6000_0000, 0x6040_0000)`，4 MB（别名覆盖的代码分区）；PSRAM 是另一块 |
+| 52x MPI2 NOR（n16r8） | 0x1202_0000 | `[0x6202_0000, 0x6202_0000+flash-size)`，和 MPI1 PSRAM 同时存在 |
 | 56x MPI1 PSRAM | 0x1000_0000 | 0x6000_0000，8 MB；CBUS 视图只有 MPI1 窗口的 4 MB |
 | 56x MPI3 flash | 0x1400_0000 | `[0x6400_0000, 0x6500_0000)`，16 MB |
 
 不管哪种，machine 都是同一段 `memory_region_init_alias()`：把一块存储同时挂到
 它的 CBUS 和 SBUS 地址上。`mpi1-psram` 只决定 0x1000_0000 背后是 RAM 还是
-ROM，不改变挂法。所以 CPU 从任一地址读到的字节相同，EZIP/EPIC/LCDC/DMA 这些
-读 guest 内存的模型直接拿寄存器里的地址去读，不需要各自维护翻译开关。
-`notes/qtest-sifli.sh` 的 [7e] 在 52x（PSRAM 和 NOR 两种配置）与 56x 上各钉
-一遍：两个地址读到同一份、写一边另一边立即可见、EZIP 用 SBUS 地址能解出流。
+ROM，不改变挂法。52x 的启动 flash 独立于 MPI1：`flash-base` 不在 MPI1 窗口
+时，machine 在它那里建 ROM，并按 `+0x50000000` 建 SBUS 别名，MPI1 照常按
+`mpi1-psram` 建——n16r8 的 MPI2 NOR 和 MPI1 PSRAM 就是这样一起用的。两个
+地址读到同一份字节，EZIP/EPIC/LCDC/DMA 这些读 guest 内存的模型直接拿寄存器里
+的地址去读，不需要各自维护翻译开关。
+`notes/qtest-sifli.sh` 的 [7e] 在 52x（PSRAM、MPI1 NOR、MPI2 NOR 三种配置）
+与 56x 上各钉一遍：两个地址读到同一份、写一边另一边立即可见、EZIP 用 SBUS
+地址能解出流。
 
 56x machine 还拒绝会让 flash 和 PSRAM 互相遮住的 `flash-base`，开区间
 `(0x10000000 - flash-size, 0x10000000 + psram-size)`：下界是镜像尾部伸进
@@ -846,6 +856,9 @@ PSRAM 的 CBUS 窗口，上界是 flash 的 SBUS 别名落进 PSRAM。默认 0x1
 PSRAM 模式没有这个问题：0x1000_0000 和 0x6000_0000 本来就是同一块 16 MB
 RAM，两个地址都挂满。56x 也没有：PSRAM 在 0x6000_0000（CBUS 视图
 0x1000_0000，只到 MPI1 窗口的 4 MB），flash 别名在 0x6400_0000，互不重叠。
+52x 的 MPI2 NOR 也没有：别名在 0x6202_0000，PSRAM 的 SBUS 视图只到
+`0x6000_0000 + psram-size`，machine 在启动前检查两者不重叠，别名按
+flash-size 挂满，不受 4 MB 限制。
 
 一个副作用：NOR 模式下 52x machine 的 PSRAM region 仍从 0x6000_0000 建，
 mtree 里两边都看得见；实际访问 `[0x6000_0000, 0x6040_0000)` 按别名走 flash。

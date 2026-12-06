@@ -25,9 +25,21 @@
  * property (-M sf32lb52x,flash-base=...) and not a compile-time constant.
  * mem_map.h defines FLASH_BASE_ADDR as QSPI1_MEM_BASE, but that is only the
  * default for the parts currently in the SDK.
+ *
+ * flash-base is the base of the code partition, not of the MPI window: the
+ * n16r8 board puts its code at MPI2+0x20000 (ptab.yaml), so its vector table
+ * and the image's load address are 0x12020000.
  */
 #define SF32LB52X_QSPI1_MEM_BASE    0x10000000ULL
 #define SF32LB52X_QSPI2_MEM_BASE    0x12000000ULL
+
+/*
+ * The MPI1 CBUS window. QSPI2 starts 32 MB above QSPI1, so a QSPI1 window
+ * cannot grow past that without hiding MPI2. This bounds the CBUS view of
+ * the MPI1 PSRAM; its SBUS view at 0x6000_0000 is not bounded by it.
+ */
+#define SF32LB52X_QSPI1_WINDOW_SIZE \
+    (SF32LB52X_QSPI2_MEM_BASE - SF32LB52X_QSPI1_MEM_BASE)
 
 /*
  * Default size of the XIP window, used when the machine is not told otherwise

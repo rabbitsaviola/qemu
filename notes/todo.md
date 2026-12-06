@@ -6,13 +6,13 @@ code-reviewer 审查和 test-verifier 变异验证。没有 `[BUG]` 或 `[FALSE-
 
 ## 代码健壮性
 
-- [ ] **52x NOR 的 SBUS 别名没有守卫**（[MAYBE]）
-  `hw/arm/sifli-sf32lb52x.c` 的 `flash_sbus` 用 32 位 `flash_base + 0x5000_0000`
-  挂载：`-M sf32lb52x,mpi1-psram=off,flash-base=0xf0000000` 会回绕到
-  `0x40000000` 压住 HPSYS 外设；`psram-size < 4 MB` 时 4 MB 别名会压住 PSRAM。
-  56x 的 `sifli_flash_base_overlaps_psram()` 已检查回绕和重叠，默认配置和 SDK
-  板子不触发。建议抽共享守卫，并给 52x 补 verify/qtest 用例。
-  用户 2026-12-06 决定「先不修」。
+- [ ] **52x MPI1 NOR 的 4 MB 别名仍会压住小 PSRAM 的前缀**（[MAYBE]）
+  拆分 MPI 映射时补了外围守卫：`flash-base` 在 MPI1 之外时检查它的 CBUS 段
+  不压 MPI1 窗口、SBUS 别名不回绕也不落进 PSRAM；`mpi1-psram=off` 配 MPI1
+  之外的 `flash-base` 直接报错。剩下的只有 `psram-size < 4 MB` 时别名按优先级
+  压住 PSRAM 前缀这一条——这是 a128r16 ptab（psram_data 从 +4 MB 起）的前提，
+  验收板不触发。要彻底解决得给外设单开 SBUS `AddressSpace`（见
+  `peripherals.md` §8.3）。
 
 - [ ] **`SIFLI_RAMLESS` 缺 `depends on SIFLI_LCDC`**（[MAYBE]）
   `hw/display/Kconfig`。`sifli-ramless.c` 调用 `sifli_lcdc_render_layer()`，
