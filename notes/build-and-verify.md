@@ -676,6 +676,43 @@ git log -1 --format=%B | grep -E "^(Signed-off-by|Co-Authored-By)"
 
 `Signed-off-by:` 的邮箱**必须和 author 一致**，否则 CI 的 `check-dco` 直接失败。
 
+### ⑦ 手表整机回归（lvgl/watch）
+
+PR #1 的验收对象是 `example/multimedia/lvgl/watch`（v8），它一次盖住字体、
+EZIP 调色板、EPIC 图层变换、LCDC 帧路径和触控。构建两块 52x 板：
+
+```bash
+cd ~/code/sifli-sdk && source ./export.sh
+cd example/multimedia/lvgl/watch/project
+scons --board=sf32lb52-lchspi-ulp_hcpu -j8    # PR 说明里验收用的板
+scons --board=sf32lb52-lcd_n16r8_hcpu -j8
+```
+
+两块板的 flash 布局不同：lchspi-ulp 是单个 `main.bin` 放在 `0x12020000`；
+n16r8 拆成 `output/main.app.bin`（`0x12020000`）和 flash2 的
+`main.hcpu_flash2_img.bin`（`0x12320000`）、`main.hcpu_flash2_font.bin`
+（`0x12420000`），后两块用 `-device loader` 预置。跑法（以 lchspi-ulp 为例）：
+
+```bash
+B=~/code/sifli-sdk/example/multimedia/lvgl/watch/project/build_sf32lb52-lchspi-ulp_hcpu
+~/build-sifli/qemu-system-arm \
+  -M "sf32lb52x,flash-base=0x12020000,flash-size=0x700000,psram-size=0x800000,ezip-tool=$HOME/code/sifli-sdk/tools/png2ezip/ezip_linux" \
+  -device ft6146,id=touch,bus=i2c1,irqchip=gpio1,irq-pin=41 \
+  -device sifli-lcd-panel -display none \
+  -serial file:/tmp/watch.log -monitor unix:/tmp/watch.sock,server=on,wait=off \
+  -kernel $B/main.bin
+```
+
+等串口出现 `Trans-anim finish` 再发 `screendump /tmp/watch.ppm` 给 monitor
+socket。截出来的 PPM 每行按 4 字节对齐（390 像素 = 1170 字节，行距 1172），
+按 3 字节/像素直接读会错位。
+
+判据和结果：主菜单（时钟、邮件、天气、闹钟图标 + 大号中文）出现，串口没有
+assert/panic，freetype 字体和 0x13 调色板图标都正常；`-device ft6146` 的
+坐标是板级接线（lchspi-ulp 是 i2c1/PA41），不接它触控驱动会一直报
+`i2c sem timeout`，不影响显示。两块板的截图逐字节相同（64867 个非黑像素，
+0 像素差）。PR 里"和真机差 0.84%"需要真机截图，本地没有参考图，跑不出来。
+
 ---
 
 ## 3. 一条命令跑完
