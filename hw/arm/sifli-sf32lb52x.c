@@ -520,6 +520,14 @@ static void sifli_sf32lb52x_init(MachineState *machine)
     }
 
     /*
+     * The external DMA's job on this part is to copy LCD layer buffers, and
+     * the HAL polls its ISR rather than a channel. It is a single register
+     * block with one interrupt line, not part of either DMAC above.
+     */
+    sysbus_create_simple("sifli-extdma", SF32LB52X_EXTDMA_BASE,
+                         qdev_get_gpio_in(armv7m, SF32LB52X_IRQ_EXTDMA));
+
+    /*
      * All five USARTs exist so that firmware probing them finds something.
      * Only the first is given a backend: it is the one a board wires to the
      * console, and the one "-serial" reaches through serial_hd(0).

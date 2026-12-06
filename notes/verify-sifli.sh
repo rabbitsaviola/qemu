@@ -213,6 +213,7 @@ include/hw/arm/sf32lb56x.h
 hw/char/sifli-usart.c
 include/hw/char/sifli-usart.h
 hw/dma/sifli-dma.c
+hw/dma/sifli-extdma.c
 include/hw/dma/sifli-dma.h
 hw/display/sifli-epic.c
 include/hw/display/sifli-epic.h

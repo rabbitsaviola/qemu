@@ -1439,6 +1439,53 @@ check 0x50001 "DPIL 掩码关闭：RAW 仍置，STAT 不置"
 check 0x1     "DPI_CTRL 读回 DPI_EN"
 
 echo
+echo "[21] 52x EXTDMA：非压缩拷贝"
+# 一组寄存器、没有通道：写 CCR.EN 就在这次写里拷完。32 位项、源/目的都递增，
+# CCR = EN(1) | TCIE(2) | DSTINC(0x40) | SRCINC(0x80) | DSTSIZE 2<<8 |
+# SRCSIZE 2<<10 = 0xac3。拷贝完 EN 自清，ISR 置 GIF|TCIF|HTIF。
+# 压缩使能（CMPRCR.CMPREN）不猜格式，置 TEIF 且不动 CNDTR。
+out=$(run \
+    'writel 0x20004000 0x11223344' \
+    'writel 0x20004004 0x55667788' \
+    'writel 0x50001010 0x20004000' \
+    'writel 0x50001014 0x20008000' \
+    'writel 0x5000100c 0x00000002' \
+    'readl 0x50001000' \
+    'writel 0x50001008 0x00000ac3' \
+    'readl 0x20008000' \
+    'readl 0x20008004' \
+    'readl 0x50001000' \
+    'readl 0x5000100c' \
+    'readl 0x50001008' \
+    'writel 0x50001004 0x00000002' \
+    'readl 0x50001000' \
+    'writel 0x50001004 0x00000004' \
+    'readl 0x50001000' \
+    'writel 0x50001004 0x00000001' \
+    'readl 0x50001000' \
+    'writel 0x50001020 0x00000001' \
+    'writel 0x5000100c 0x00000002' \
+    'writel 0x50001008 0x00000ac3' \
+    'readl 0x50001000' \
+    'readl 0x5000100c' \
+    'writel 0x50001008 0x80000000' \
+    'readl 0x50001008')
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check 0x0        "使能前 ISR 为空"
+check 0x11223344 "第一项搬到目的"
+check 0x55667788 "第二项搬到目的"
+check 0x7        "ISR = GIF|TCIF|HTIF"
+check 0x0        "CNDTR 落 0"
+check 0xac2      "EN 自清，其余位保留"
+check 0x5        "清 TCIF 后剩 GIF|HTIF"
+check 0x1        "清 HTIF 后剩 GIF"
+check 0x0        "CGIF 清全部"
+check 0x9        "压缩使能：TEIF|GIF，不搬"
+check 0x2        "压缩使能：CNDTR 不动"
+check 0x0        "CCR.RESET 清掉所有寄存器"
+
+echo
 if [ "$FAILED" -eq 0 ]; then
     echo "全部通过。"
     exit 0

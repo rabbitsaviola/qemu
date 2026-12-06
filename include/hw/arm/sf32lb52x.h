@@ -114,6 +114,7 @@
 #define SF32LB52X_BTIM2_BASE        0x500b1000ULL
 #define SF32LB52X_DMAC1_BASE        0x50081000ULL
 #define SF32LB52X_DMAC2_BASE        0x40001000ULL
+#define SF32LB52X_EXTDMA_BASE       0x50001000ULL
 #define SF32LB52X_CRC1_BASE         0x50048000ULL
 #define SF32LB52X_GPIO1_BASE        0x500a0000ULL
 #define SF32LB52X_GPIO2_BASE        0x40080000ULL
@@ -309,6 +310,7 @@ extern const unsigned sf32lb52x_num_i2cs;
 #define SF32LB52X_IRQ_USART2        74
 #define SF32LB52X_IRQ_SPI2          75
 #define SF32LB52X_IRQ_I2C2          76
+#define SF32LB52X_IRQ_EXTDMA        77
 /* I2C4's line sits below I2C3's; the numbering is not in base-address order. */
 #define SF32LB52X_IRQ_I2C4          78
 #define SF32LB52X_IRQ_GPIO1         84

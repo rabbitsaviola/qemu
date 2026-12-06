@@ -480,6 +480,18 @@ CIRC 绕回时，硬件**把 CM0AR 也恢复到通道使能时的值**，不只�
   长度由 PTC 程序稍后写进 CNDTR。模型若在使能时无条件搬一次，会把 CM0AR 提前
   推进 4 字节，PTC 表地址就错了一格。`qtest-sifli.sh` 的 [6b] 钉的就是这条。
 
+### 5.5 外挂的 EXTDMA（52x）
+
+`hw/dma/sifli-extdma.c`，`0x5000_1000`，IRQ 77，只有一组寄存器、没有通道。
+它做非压缩的 mem2mem 拷贝（LCD 图层搬运），`CCR.EN` 一写就在这次写里拷完。
+
+`ISR` 完成时同时置 GIF/TCIF/HTIF：HAL 的两条等待路径分别轮询 TCIF 和 HTIF，
+同步模型没有"搬了一半"的时刻，两个都置才不会让某条路径空转。`CMPRCR.CMPREN`
+置位时模型不猜压缩格式，置 TEIF 拒绝，`CNDTR` 保持原值。
+
+56x 的同一外设在 `0x4001_7000`，由 `sifli-ramless.c` 连同 PTC1 一起建模，
+所以这个独立设备只在 52x 上实例化。
+
 ---
 
 ## 6. EZIP（解压加速器）
