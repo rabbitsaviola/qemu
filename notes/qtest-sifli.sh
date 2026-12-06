@@ -25,13 +25,14 @@
 # [18] 是两代 EPIC 的对照：同一个 CFG 值要在 52x 和 56x 下解出不同结果，
 # 所以它自己起两台机器，故意不走上面那个绑死 sf32lb52x 的 run()。
 #
-# [19] 是 56x 的 ramless 帧完成（PTC1 + EXTDMA）：要推时钟，所以和 [13]–[16]
-# 一样用 clock_step，只是 machine 换成 sf32lb56x。
+# [19]/[20] 是 56x 的 ramless 帧完成与 DPI 帧入口；[57-*]/[58-*] 是 57x 和
+# 58x 各自的检查。
 #
-# [20] 是 LCDC 的 DPI_CTRL 帧入口和 DPIL 中断：plain DPI 屏不发 COMMAND.START，
-# 由这一位触发；同样推时钟、走 56x。
+# 检查按 machine 分组：qtest_52x / qtest_cross / qtest_56x / qtest_52x_ext /
+# qtest_57x / qtest_58x。qtest_cross 是 52x 与 56x 的 EPIC 对照，选这两个
+# 系列时都会跑。默认跑全部，也可以只跑一个系列：
 #
-# 用法：bash notes/qtest-sifli.sh
+# 用法：bash notes/qtest-sifli.sh [52x|56x|57x|58x|all]
 #
 # 环境变量可覆盖：
 #   SIFLI_QEMU_BUILD  构建目录（默认 ~/build-sifli）
@@ -132,6 +133,46 @@ run_clock_56x() {
               -serial none -accel qtest
 }
 
+check() {
+    i=$((i + 1))
+    local want=$1 what=$2 got
+    got=$(echo "$vals" | sed -n "${i}p" | sed 's/^OK //')
+    if [ -n "$got" ] && [ $((got)) -eq $((want)) ]; then
+        printf '  [PASS] %-40s = %s\n' "$what" "$got"
+    else
+        printf '  [FAIL] %-40s 期望 %s，实际 %s\n' "$what" "$want" "${got:-<无>}"
+        FAILED=$((FAILED + 1))
+    fi
+}
+
+# check 的容差版，给定时器用：读 CVR 的时刻和拍边界不一定对齐，窗口里少
+# 一拍或多一拍都正常（窗口越短越明显）。want 是期望拍数，tol 是允许的偏差。
+check_near() {
+    i=$((i + 1))
+    local want=$1 tol=$2 what=$3 got
+    got=$(echo "$vals" | sed -n "${i}p" | sed 's/^OK //')
+    if [ -n "$got" ] && [ $((got)) -ge $((want - tol)) ] \
+                   && [ $((got)) -le $((want + tol)) ]; then
+        printf '  [PASS] %-40s = %s\n' "$what" "$got"
+    else
+        printf '  [FAIL] %-40s 期望 %s±%s，实际 %s\n' \
+            "$what" "$want" "$tol" "${got:-<无>}"
+        FAILED=$((FAILED + 1))
+    fi
+}
+
+# 取这一轮里第 n 个读命令的返回值（十进制）。读不到当 0，由 check 去报。
+rd() {
+    local x
+    x=$(echo "$vals" | sed -n "${1}p" | sed 's/^OK //')
+    echo $(( ${x:-0} ))
+}
+
+# 下面每个函数是一个芯片系列的检查。默认全跑；选单个系列时只跑它的那组
+# （qtest_cross 是 52x/56x 的 EPIC 对照，两个系列都跑）。
+SERIES=${1:-all}
+
+qtest_52x() {
 out=$(run \
     'writel 0x50000010 0x10' \
     'readl 0x50000008' \
@@ -265,40 +306,6 @@ fi
 # 只取读命令的返回（写命令只回一个 "OK"）。qtest 回的是 64 位十六进制。
 vals=$(echo "$out" | grep '^OK 0x')
 i=0
-check() {
-    i=$((i + 1))
-    local want=$1 what=$2 got
-    got=$(echo "$vals" | sed -n "${i}p" | sed 's/^OK //')
-    if [ -n "$got" ] && [ $((got)) -eq $((want)) ]; then
-        printf '  [PASS] %-40s = %s\n' "$what" "$got"
-    else
-        printf '  [FAIL] %-40s 期望 %s，实际 %s\n' "$what" "$want" "${got:-<无>}"
-        FAILED=$((FAILED + 1))
-    fi
-}
-
-# check 的容差版，给定时器用：读 CVR 的时刻和拍边界不一定对齐，窗口里少
-# 一拍或多一拍都正常（窗口越短越明显）。want 是期望拍数，tol 是允许的偏差。
-check_near() {
-    i=$((i + 1))
-    local want=$1 tol=$2 what=$3 got
-    got=$(echo "$vals" | sed -n "${i}p" | sed 's/^OK //')
-    if [ -n "$got" ] && [ $((got)) -ge $((want - tol)) ] \
-                   && [ $((got)) -le $((want + tol)) ]; then
-        printf '  [PASS] %-40s = %s\n' "$what" "$got"
-    else
-        printf '  [FAIL] %-40s 期望 %s±%s，实际 %s\n' \
-            "$what" "$want" "$tol" "${got:-<无>}"
-        FAILED=$((FAILED + 1))
-    fi
-}
-
-# 取这一轮里第 n 个读命令的返回值（十进制）。读不到当 0，由 check 去报。
-rd() {
-    local x
-    x=$(echo "$vals" | sed -n "${1}p" | sed 's/^OK //')
-    echo $(( ${x:-0} ))
-}
 
 echo "qtest 写路径验证（$QEMU）"
 echo
@@ -417,65 +424,6 @@ echo "[7e] SBUS 别名：同一块内存挂两个地址"
 # 这一段要把链上的位置存起来还回去。
 saved_vals=$vals
 saved_i=$i
-
-# 56x：14 字节的裸 deflate 流放进 flash（-kernel 落在 0x14000000），CPU 从
-# CBUS 和 SBUS 两个地址读，EZIP 用 SBUS 地址解。
-f=$(mktemp)
-printf '\x13\x54\x32\x76\x09\x4d\x2b\xef\x98\xb9\x6a\xf7\x19\x00' > "$f"
-out7e=$(printf '%s\n' \
-    'readl 0x14000000' \
-    'readl 0x64000000' \
-    'writel 0x40006018 0x00030000' \
-    'writel 0x40006008 0x20002000' \
-    'writel 0x40006004 0x64000000' \
-    'writel 0x4000600c 0x00000003' \
-    'writel 0x40006000 0x00000001' \
-    'readl 0x20002000' \
-    'readl 0x20002004' \
-    'readl 0x20002008' \
-    | qtest_run "$QTEST_TIMEOUT" sf32lb56x -display none -serial none \
-          -accel qtest -kernel "$f")
-rm -f "$f"
-vals=$(echo "$out7e" | grep '^OK 0x')
-i=0
-check 0x76325413 "56x CPU 读 flash CBUS 0x14000000"
-check 0x76325413 "56x CPU 读 flash SBUS 0x64000000"
-check 0x44332211 "56x EZIP 用 SBUS 地址解 flash：前 4 字节"
-check 0x88776655 "56x EZIP 用 SBUS 地址解 flash：次 4 字节"
-check 0xccbbaa99 "56x EZIP 用 SBUS 地址解 flash：末 4 字节"
-
-# 56x PSRAM：写 SBUS 0x60000000，CPU 从 CBUS 0x10000000 也要读到同一份；
-# 写 CBUS 也要能从 SBUS 看到。EZIP 用 SBUS 地址解 PSRAM 里的流。
-out7e=$(printf '%s\n' \
-    'write 0x60000000 0x10 0x13543276094d2bef98b96af719000000' \
-    'readl 0x60000000' \
-    'readl 0x10000000' \
-    'writel 0x603ffffc 0xcafebabe' \
-    'readl 0x103ffffc' \
-    'writel 0x60400000 0x5a5a5a5a' \
-    'readl 0x10400000' \
-    'writel 0x40006018 0x00030000' \
-    'writel 0x40006008 0x20002000' \
-    'writel 0x40006004 0x60000000' \
-    'writel 0x4000600c 0x00000003' \
-    'writel 0x40006000 0x00000001' \
-    'readl 0x20002000' \
-    'readl 0x20002004' \
-    'readl 0x20002008' \
-    'writel 0x60000000 0xdeadbeef' \
-    'readl 0x10000000' \
-    | qtest_run "$QTEST_TIMEOUT" sf32lb56x -display none -serial none \
-          -accel qtest)
-vals=$(echo "$out7e" | grep '^OK 0x')
-i=0
-check 0x76325413 "56x CPU 读 PSRAM SBUS 0x60000000"
-check 0x76325413 "56x CPU 从 CBUS 0x10000000 读到同一份"
-check 0xcafebabe "56x PSRAM CBUS 视图覆盖到 4 MB（0x103ffffc）"
-check 0 "56x PSRAM 的 CBUS 视图不越过 4 MB（0x10400000）"
-check 0x44332211 "56x EZIP 解 PSRAM 源：前 4 字节"
-check 0x88776655 "56x EZIP 解 PSRAM 源：次 4 字节"
-check 0xccbbaa99 "56x EZIP 解 PSRAM 源：末 4 字节"
-check 0xdeadbeef "56x 写 SBUS，CBUS 地址立即可见"
 
 # 52x 默认（mpi1-psram）：0x10000000 是 PSRAM 的 MPI1 CBUS 视图，
 # 0x60000000 是同一块 PSRAM 的 SBUS 视图。-kernel 把流放进 CBUS 视图，
@@ -1458,6 +1406,9 @@ else
     fi
 fi
 
+}
+
+qtest_cross() {
 echo
 echo "[18] EPIC：两代 variant 的解码与图层集合"
 # 同一个 CFG 值在两代下必须解出不同结果，这是钉住"两套 decode 没写反"的唯一办法。
@@ -1540,6 +1491,70 @@ check 0xe007e007 "56x：L2 参与合成"
 check 0x1f001f00 "52x：没有 L2 这一层"
 check 0xf8001f00 "56x：FILTER_EN 在 bit14，绿像素被抠掉"
 check 0xf8001f00 "52x：FILTER_EN 在 bit15，绿像素被抠掉"
+
+}
+
+qtest_56x() {
+echo
+echo "[7e-56x] SBUS 别名：56x 的 flash 与 PSRAM"
+# 56x：14 字节的裸 deflate 流放进 flash（-kernel 落在 0x14000000），CPU 从
+# CBUS 和 SBUS 两个地址读，EZIP 用 SBUS 地址解。
+f=$(mktemp)
+printf '\x13\x54\x32\x76\x09\x4d\x2b\xef\x98\xb9\x6a\xf7\x19\x00' > "$f"
+out7e=$(printf '%s\n' \
+    'readl 0x14000000' \
+    'readl 0x64000000' \
+    'writel 0x40006018 0x00030000' \
+    'writel 0x40006008 0x20002000' \
+    'writel 0x40006004 0x64000000' \
+    'writel 0x4000600c 0x00000003' \
+    'writel 0x40006000 0x00000001' \
+    'readl 0x20002000' \
+    'readl 0x20002004' \
+    'readl 0x20002008' \
+    | qtest_run "$QTEST_TIMEOUT" sf32lb56x -display none -serial none \
+          -accel qtest -kernel "$f")
+rm -f "$f"
+vals=$(echo "$out7e" | grep '^OK 0x')
+i=0
+check 0x76325413 "56x CPU 读 flash CBUS 0x14000000"
+check 0x76325413 "56x CPU 读 flash SBUS 0x64000000"
+check 0x44332211 "56x EZIP 用 SBUS 地址解 flash：前 4 字节"
+check 0x88776655 "56x EZIP 用 SBUS 地址解 flash：次 4 字节"
+check 0xccbbaa99 "56x EZIP 用 SBUS 地址解 flash：末 4 字节"
+
+# 56x PSRAM：写 SBUS 0x60000000，CPU 从 CBUS 0x10000000 也要读到同一份；
+# 写 CBUS 也要能从 SBUS 看到。EZIP 用 SBUS 地址解 PSRAM 里的流。
+out7e=$(printf '%s\n' \
+    'write 0x60000000 0x10 0x13543276094d2bef98b96af719000000' \
+    'readl 0x60000000' \
+    'readl 0x10000000' \
+    'writel 0x603ffffc 0xcafebabe' \
+    'readl 0x103ffffc' \
+    'writel 0x60400000 0x5a5a5a5a' \
+    'readl 0x10400000' \
+    'writel 0x40006018 0x00030000' \
+    'writel 0x40006008 0x20002000' \
+    'writel 0x40006004 0x60000000' \
+    'writel 0x4000600c 0x00000003' \
+    'writel 0x40006000 0x00000001' \
+    'readl 0x20002000' \
+    'readl 0x20002004' \
+    'readl 0x20002008' \
+    'writel 0x60000000 0xdeadbeef' \
+    'readl 0x10000000' \
+    | qtest_run "$QTEST_TIMEOUT" sf32lb56x -display none -serial none \
+          -accel qtest)
+vals=$(echo "$out7e" | grep '^OK 0x')
+i=0
+check 0x76325413 "56x CPU 读 PSRAM SBUS 0x60000000"
+check 0x76325413 "56x CPU 从 CBUS 0x10000000 读到同一份"
+check 0xcafebabe "56x PSRAM CBUS 视图覆盖到 4 MB（0x103ffffc）"
+check 0 "56x PSRAM 的 CBUS 视图不越过 4 MB（0x10400000）"
+check 0x44332211 "56x EZIP 解 PSRAM 源：前 4 字节"
+check 0x88776655 "56x EZIP 解 PSRAM 源：次 4 字节"
+check 0xccbbaa99 "56x EZIP 解 PSRAM 源：末 4 字节"
+check 0xdeadbeef "56x 写 SBUS，CBUS 地址立即可见"
 
 echo
 echo "[19] 56x ramless：PTC1 帧完成中断与 EXTDMA 图层指针"
@@ -1675,6 +1690,9 @@ check 0x0     "写 1 清后 IRQ 读回 0"
 check 0x50001 "DPIL 掩码关闭：RAW 仍置，STAT 不置"
 check 0x1     "DPI_CTRL 读回 DPI_EN"
 
+}
+
+qtest_52x_ext() {
 echo
 echo "[21] 52x EXTDMA：非压缩拷贝"
 # 一组寄存器、没有通道：写 CCR.EN 就在这次写里拷完。32 位项、源/目的都递增，
@@ -1899,6 +1917,571 @@ check 0xfffff7fd "默认相乘：alpha 0x80 × 遮罩 0x80"
 check 0xffffffffffff00f8 "遮罩按步进逐行取：只有 (1,1) 可见"
 check 0x00f8ffff "遮罩 BR 之外不画（x 上界）"
 check 0xffff00f8 "遮罩 y 原点生效（y=0 那行被挡）"
+
+}
+
+# ------------------------------------------------------------------
+# 57x
+# ------------------------------------------------------------------
+qtest_57x() {
+echo "qtest 写路径验证（$QEMU）：sf32lb57x"
+echo
+echo "[57-1] RCC：ESR/ECR 别名与 tick 时钟"
+# 57x 保留 52x 的 set/clear 别名；tick 时钟也由 CSR.SEL_TICK 与
+# CFGR.TICKDIV 决定（该系列的 SDK 定义了固定时钟补偿
+# SYSTICK_HIGH_PRICISION_FIXED_CLK_SUPPORT）。
+out=$(printf '%s\n' \
+    'writel 0x50000010 0x10' \
+    'readl 0x50000008' \
+    'writel 0x50000018 0x10' \
+    'readl 0x50000008' \
+    'readl 0xe000e010' \
+    'writel 0xe000e014 0x00ffffff' \
+    'writel 0xe000e010 0x1' \
+    'clock_step 10000000' 'readl 0xe000e018' \
+    'clock_step 100000000' 'readl 0xe000e018' \
+    'writel 0x50000024 0x003c0000' \
+    'writel 0x50000020 0x00004001' \
+    'clock_step 10000000' 'readl 0xe000e018' \
+    'clock_step 100000000' 'readl 0xe000e018' \
+  | qtest_run "$QTEST_TIMEOUT" sf32lb57x -display none -serial none \
+        -accel qtest)
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check 0x10 "ESR1 写 bit4 后读 ENR1"
+check 0x0  "ECR1 写 bit4 后读 ENR1"
+check 0x0  "复位 CSR：refclk 有源，计数器默认停着"
+# CVR 往下数，窗口 = 前一次读 - 后一次读（同 [13]）。
+lxt=$(( $(rd 4) - $(rd 5) ))
+hrc=$(( $(rd 6) - $(rd 7) ))
+vals=$(printf 'OK 0x%x\nOK 0x%x\n' "$lxt" "$hrc")
+i=0
+check_near 3276 4 "复位 tick（LXT 32768 Hz）：100 ms 走 3276 拍"
+check_near 80000 5 "程序成 HRC48/60 后：100 ms 走 80000 拍"
+
+echo
+echo "[57-2] GTIMR：PMUC.CR.SEL_RTC 选择低功耗时钟"
+# GTIMR 在 HPSYS_AON 0x2c；AON 没有 52x 的 CR3，寄存器因此前移。频率由
+# PMUC.CR.SEL_RTC（bit1）在 RC 10 kHz 和 LXT 32768 Hz 之间切换。
+out=$(printf '%s\n' \
+    'readl 0x500c002c' \
+    'clock_step 100000000' 'readl 0x500c002c' \
+    'writel 0x500ca000 0x2' \
+    'clock_step 100000000' 'readl 0x500c002c' \
+    'clock_step 100000000' 'readl 0x500c002c' \
+  | qtest_run "$QTEST_TIMEOUT" sf32lb57x -display none -serial none \
+        -accel qtest)
+vals=$(echo "$out" | grep '^OK 0x')
+rc=$(( $(rd 2) - $(rd 1) ))
+lxt=$(( $(rd 4) - $(rd 3) ))
+vals=$(printf 'OK 0x%x\nOK 0x%x\n' "$rc" "$lxt")
+i=0
+check_near 1000 2 "复位：RC 10 kHz，100 ms 走 1000 拍"
+check_near 3277 3 "置 SEL_RTC：100 ms 走 3277 拍"
+
+echo
+echo "[57-3] EPIC：57x 的解码、图层与寄存器位置"
+# 57x 的 CFG 是第三套：ACTIVE 在 bit31、FILTER_EN 在 bit14；MASK 移到
+# 0xe0，AHB 在 0x15c；L2 是矩阵层，没有 EXTENTS，SRC/FILL/FILTER/MISC 比
+# 52x 低四个字节。同一份 CFG 在 52x/56x 下解不出同样的结果。
+out=$(printf '%s\n' \
+    'write 0x20002000 0x4 0x00f800f8' \
+    'write 0x20002004 0x4 0xe007e007' \
+    'writel 0x50007018 0x000000ff' \
+    'writel 0x50007010 0x00000000' \
+    'writel 0x50007014 0x00000001' \
+    'writel 0x5000715c 0x00000000' \
+    'writel 0x50007160 0x20001000' \
+    'writel 0x50007164 0x00000000' \
+    'writel 0x50007050 0x80020000' \
+    'writel 0x50007054 0x00000000' \
+    'writel 0x50007058 0x00000001' \
+    'writel 0x50007060 0x20002000' \
+    'writel 0x50007000 0x00000001' \
+    'read 0x20001000 0x4' \
+    'writel 0x50007070 0x80020000' \
+    'writel 0x50007074 0x00000000' \
+    'writel 0x50007078 0x00000001' \
+    'writel 0x50007080 0x20002004' \
+    'writel 0x50007000 0x00000001' \
+    'read 0x20001000 0x4' \
+    'writel 0x50007090 0x80020000' \
+    'writel 0x50007094 0x00000000' \
+    'writel 0x50007098 0x00000001' \
+    'writel 0x500070a0 0x20002004' \
+    'writel 0x50007000 0x00000001' \
+    'read 0x20001000 0x4' \
+  | qtest_run "$QTEST_TIMEOUT" sf32lb57x -display none -serial none \
+        -accel qtest)
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check 0x00f800f8 "L0 被激活（ACTIVE 在 bit31）"
+check 0xe007e007 "L1 参与合成"
+check 0xe007e007 "L2 的 SRC 在 0xa0，参与合成"
+
+# 同一个 L0，FILTER_EN 在 bit14（56x 同位置，52x 在 bit15），把绿像素抠掉。
+out=$(printf '%s\n' \
+    'write 0x20002000 0x4 0xf800e007' \
+    'writel 0x50007018 0x000000ff' \
+    'writel 0x50007010 0x00000000' \
+    'writel 0x50007014 0x00000001' \
+    'writel 0x5000715c 0x00000000' \
+    'writel 0x50007160 0x20001000' \
+    'writel 0x50007164 0x00000000' \
+    'writel 0x50007070 0x00000000' \
+    'writel 0x50007090 0x00000000' \
+    'writel 0x5000705c 0x0000ff00' \
+    'writel 0x50007050 0x80024000' \
+    'writel 0x50007054 0x00000000' \
+    'writel 0x50007058 0x00000001' \
+    'writel 0x50007060 0x20002000' \
+    'writel 0x50007000 0x00000001' \
+    'read 0x20001000 0x4' \
+  | qtest_run "$QTEST_TIMEOUT" sf32lb57x -display none -serial none \
+        -accel qtest)
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check 0xf8001f00 "FILTER_EN 在 bit14，绿像素被抠掉"
+
+# 遮罩：MASK 整块在 0xe0，WIDTH 在 bit16，ACTIVE 在 bit31。A8 源 0x00/0xff
+# 让左边像素完全透明，右边保持图层红。
+out=$(printf '%s\n' \
+    'writel 0x50007010 0' \
+    'writel 0x50007014 1' \
+    'writel 0x50007018 0x02000000' \
+    'writel 0x5000715c 0' \
+    'writel 0x50007160 0x20008000' \
+    'writel 0x50007164 0' \
+    'writel 0x50007054 0' \
+    'writel 0x50007058 1' \
+    'write 0x20004000 4 0x00f800f8' \
+    'writel 0x50007060 0x20004000' \
+    'writel 0x50007050 0x80040000' \
+    'write 0x20006000 2 0x00ff' \
+    'writel 0x500070ec 0x20006000' \
+    'writel 0x500070e8 1' \
+    'write 0x20008000 4 0xffffffff' \
+    'writel 0x500070e4 0' \
+    'writel 0x500070e0 0x80020004' \
+    'writel 0x50007000 1' \
+    'read 0x20008000 4' \
+  | qtest_run "$QTEST_TIMEOUT" sf32lb57x -display none -serial none \
+        -accel qtest)
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check 0xffff00f8 "A8 遮罩：0x00 的像素透出背景"
+
+# DEG_FORCE 在 57x 的 VL_ROT（bit12），不在 MISC_CFG。下面只置 ROT 的
+# bit12、把 sin/cos 放进 MISC（sin=1.0, cos=0），角度字段是 0；52x 会把它
+# 当成 0 度恒等变换，57x 才按 90 度转。期望值与 [8c] 的 90 度一致。
+out=$(printf '%s\n' \
+    'write 0x20002000 0x8 0x00f8e0071f00ffff' \
+    'writel 0x50007018 0x00000080' \
+    'writel 0x50007010 0x00000000' \
+    'writel 0x50007014 0x00040004' \
+    'writel 0x5000701c 0x80040000' \
+    'writel 0x50007020 0x00000000' \
+    'writel 0x50007024 0x00040004' \
+    'writel 0x50007028 0x00010001' \
+    'writel 0x50007030 0x20002000' \
+    'writel 0x50007034 0x00001000' \
+    'writel 0x5000703c 0x00010000' \
+    'writel 0x50007040 0x00010000' \
+    'writel 0x50007048 0x10000000' \
+    'writel 0x5000716c 0x80040004' \
+    'writel 0x50007170 0x00020002' \
+    'writel 0x50007174 0x00010001' \
+    'writel 0x50007178 0x00000000' \
+    'writel 0x5000717c 0x00000000' \
+    'writel 0x5000715c 0x00000000' \
+    'writel 0x50007160 0x20003000' \
+    'writel 0x50007164 0x00000000' \
+    'writel 0x50007000 0x00000001' \
+    'readl 0x20003000' \
+    'readl 0x2000300e' \
+    'readl 0x20003018' \
+  | qtest_run "$QTEST_TIMEOUT" sf32lb57x -display none -serial none \
+        -accel qtest)
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check 0x00100010 "DEG_FORCE 在 ROT.bit12：没被源盖住的地方留背景"
+check 0xf8000010 "DEG_FORCE 在 ROT.bit12：旋转生效，只有 (3,1) 取到红"
+check 0x00100010 "DEG_FORCE 在 ROT.bit12：足迹不全的像素不画"
+
+# 坐标字段 13 位。图层放在 x=1024（TL=BR=0x400）：52x 的 10 位字段会把它
+# 截成 0，57x 才画得出来。
+out=$(printf '%s\n' \
+    'write 0x20002000 0x8 0x00f800f800f800f8' \
+    'writel 0x50007018 0x00000080' \
+    'writel 0x50007010 0x00000000' \
+    'writel 0x50007014 0x00000400' \
+    'writel 0x50007050 0x80040000' \
+    'writel 0x50007054 0x00000400' \
+    'writel 0x50007058 0x00000400' \
+    'writel 0x50007060 0x20002000' \
+    'writel 0x5000715c 0x00000000' \
+    'writel 0x50007160 0x20008000' \
+    'writel 0x50007164 0x00000000' \
+    'writel 0x50007000 0x00000001' \
+    'readl 0x20008000' \
+    'readl 0x20008800' \
+  | qtest_run "$QTEST_TIMEOUT" sf32lb57x -display none -serial none \
+        -accel qtest)
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check 0x00100010 "坐标 13 位：x=0 留在背景色"
+check 0x0000f800 "坐标 13 位：x=1024 的像素画出来了"
+
+echo
+echo "[57-4] LCDC：57x 的寄存器位置"
+# 52x 的 LCD_CONF..DPI_CTRL 整段在 57x 前移了 0x10，命令路径和帧路径都得
+# 走新的位置；用面板读 ID 和 COMMAND.START 各钉一次。
+out=$(printf '%s\n' \
+    'writel 0x5000808c 0x00000000' \
+    'writel 0x5000808c 0x00c00000' \
+    'writel 0x50008084 0x03000400' \
+    'writel 0x50008080 0x00000002' \
+    'writel 0x5000808c 0x09200000' \
+    'writel 0x50008080 0x00000005' \
+    'readl 0x50008088' \
+    'readl 0x50008004' \
+    'readl 0x50008080' \
+  | qtest_run "$QTEST_TIMEOUT" sf32lb57x -display none -serial none \
+        -accel qtest -device sifli-lcd-panel)
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check 0x331100 "读 LCD_RD 拿到 CO5300 面板 ID"
+check 0x0      "STATUS 恒不 busy"
+check 0x0      "LCD_SINGLE 恒不 busy"
+
+out=$(printf '%s\n' \
+    'writel 0x20000000 0x001f001f' \
+    'writel 0x5000801c 0x10008000' \
+    'writel 0x50008020 0x00000000' \
+    'writel 0x50008024 0x00000001' \
+    'writel 0x5000802c 0x20000000' \
+    'writel 0x5000800c 0x00000001' \
+    'writel 0x50008000 0x00000001' \
+    'readl 0x50008008' \
+    'writel 0x50008008 0x00010001' \
+    'readl 0x50008008' \
+  | qtest_run "$QTEST_TIMEOUT" sf32lb57x -display none -serial none \
+        -accel qtest -device sifli-lcd-panel)
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check 0x10001 "START 后 IRQ 置 EOF_STAT|EOF_RAW"
+check 0x0     "写 1 清后 IRQ 读回 0"
+
+echo
+echo "[57-5] LCDC：EPD 接口的 EOF 延后一拍"
+# LCD_CONF 的接口字段是 bit5:2，值 8 是 EPD_8BIT。EPD 驱动在上一帧的 EOF
+# 回调里发下一帧，同步中断会让 HAL 在仍持锁时重入（真机固件直接断言），
+# 所以 START 写完后立刻读 IRQ 必须是 0，推过 1 ms 的虚拟时间才置位。
+# 57x 的 LCD_CONF 在 0x70，TCON 的几何在 0x110/0x114；模型要按这三处新
+# 位置走，否则这一段退化成同步完成（第一读就非 0）。COMMAND.RESET 还必须
+# 取消已经排队的定时器，不然复位后还会补来一次 EOF。
+out=$(printf '%s\n' \
+    'writel 0x50008070 0x00000020' \
+    'writel 0x5000800c 0x00000001' \
+    'writel 0x50008110 0x00020000' \
+    'writel 0x50008114 0x00000001' \
+    'writel 0x20000000 0x00000002' \
+    'writel 0x5000801c 0x20010006' \
+    'writel 0x50008020 0x00000000' \
+    'writel 0x50008024 0x00000000' \
+    'writel 0x5000802c 0x20000000' \
+    'writel 0x50008000 0x00000001' \
+    'readl 0x50008008' \
+    'clock_step 2000000' \
+    'readl 0x50008008' \
+    'writel 0x50008008 0x00010001' \
+    'readl 0x50008008' \
+    'writel 0x50008000 0x00000001' \
+    'writel 0x50008000 0x00000002' \
+    'clock_step 2000000' \
+    'readl 0x50008008' \
+  | qtest_run "$QTEST_TIMEOUT" sf32lb57x -display none -serial none \
+        -accel qtest)
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check 0x0     "START 后 IRQ 仍是 0（不同步完成）"
+check 0x10001 "推过 1 ms 后 IRQ 置 EOF_STAT|EOF_RAW"
+check 0x0     "EPD 的 EOF 也能按位清掉"
+check 0x0     "COMMAND.RESET 取消已经排队的 EPD EOF"
+}
+
+# ------------------------------------------------------------------
+# 58x
+# ------------------------------------------------------------------
+qtest_58x() {
+echo "qtest 写路径验证（$QEMU）：sf32lb58x"
+echo
+echo "[58-1] 内存映射：PSRAM 别名与 VTOR"
+# -kernel 按 exec-base 落在 PSRAM1 (0x60000000)，CBUS 视图 0x10000000 读到
+# 同一份；PSRAM2 的 SBUS 0x62000000 与 CBUS 0x12000000 也是同一块。
+f=$(mktemp)
+printf '\x13\x54\x32\x76\x09\x4d\x2b\xef\x98\xb9\x6a\xf7\x19\x00' > "$f"
+out=$(printf '%s\n' \
+    'readl 0x60000000' \
+    'readl 0x10000000' \
+    'writel 0x62000000 0xdeadbeef' \
+    'readl 0x12000000' \
+    'readl 0xE000ED08' \
+  | qtest_run "$QTEST_TIMEOUT" sf32lb58x -display none -serial none \
+        -accel qtest -kernel "$f")
+rm -f "$f"
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check 0x76325413 "CPU 从 PSRAM1 SBUS 0x60000000 读 -kernel"
+check 0x76325413 "同一份从 CBUS 0x10000000 读到"
+check 0xdeadbeef "PSRAM2：写 SBUS 0x62000000，CBUS 0x12000000 可见"
+check 0x60000000 "VTOR 指向 exec-base（PSRAM1）"
+
+echo
+echo "[58-2] SysTick：tick clock 固定 LPTIM/2 = 16384 Hz"
+# 58x 没有 SYSTICK_HIGH_PRICISION_FIXED_CLK_SUPPORT，tick 时钟是常量；
+# 写 52x/57x 的 SEL_TICK/TICKDIV 不应改变它（58x 的 CSR/CFGR 在 0x10/0x14）。
+out=$(printf '%s\n' \
+    'writel 0xe000e014 0x00ffffff' \
+    'writel 0xe000e010 0x1' \
+    'clock_step 10000000' 'readl 0xe000e018' \
+    'clock_step 100000000' 'readl 0xe000e018' \
+    'writel 0x40000014 0x003c0000' \
+    'writel 0x40000010 0x00004001' \
+    'clock_step 100000000' 'readl 0xe000e018' \
+  | qtest_run "$QTEST_TIMEOUT" sf32lb58x -display none -serial none \
+        -accel qtest)
+vals=$(echo "$out" | grep '^OK 0x')
+first=$(( $(rd 1) - $(rd 2) ))
+second=$(( $(rd 2) - $(rd 3) ))
+vals=$(printf 'OK 0x%x\nOK 0x%x\n' "$first" "$second")
+i=0
+check_near 1638 3 "复位：100 ms 走 1638 拍"
+check_near 1638 3 "写 SEL_TICK/TICKDIV 后仍是 1638 拍"
+
+echo
+echo "[58-3] GTIMR：PMUC.CR.SEL_LPCLK 选择低功耗时钟"
+# GTIMR 在 HPSYS_AON 0x30；58x 的低功耗时钟选择在 PMUC.CR 的 bit0。
+out=$(printf '%s\n' \
+    'readl 0x40040030' \
+    'clock_step 100000000' 'readl 0x40040030' \
+    'writel 0x5004a000 0x1' \
+    'clock_step 100000000' 'readl 0x40040030' \
+    'clock_step 100000000' 'readl 0x40040030' \
+  | qtest_run "$QTEST_TIMEOUT" sf32lb58x -display none -serial none \
+        -accel qtest)
+vals=$(echo "$out" | grep '^OK 0x')
+rc=$(( $(rd 2) - $(rd 1) ))
+lxt=$(( $(rd 4) - $(rd 3) ))
+vals=$(printf 'OK 0x%x\nOK 0x%x\n' "$rc" "$lxt")
+i=0
+check_near 1000 2 "复位：RC 10 kHz，100 ms 走 1000 拍"
+check_near 3277 3 "置 SEL_LPCLK：100 ms 走 3277 拍"
+
+echo
+echo "[58-4] EPIC：58x 的解码与 L2 变换寄存器"
+# 58x 沿用 56x 的三位 FORMAT（ACTIVE 在 bit29），AHB 在 0xd8，L2 可变换、
+# 变换寄存器在 0xfc/0x108。
+out=$(printf '%s\n' \
+    'write 0x20002000 0x4 0x00f800f8' \
+    'write 0x20002004 0x4 0xe007e007' \
+    'writel 0x40007018 0x000000ff' \
+    'writel 0x40007010 0x00000000' \
+    'writel 0x40007014 0x00000001' \
+    'writel 0x400070d8 0x00000000' \
+    'writel 0x400070dc 0x20001000' \
+    'writel 0x400070e0 0x00000000' \
+    'writel 0x40007050 0x20020000' \
+    'writel 0x40007054 0x00000000' \
+    'writel 0x40007058 0x00000001' \
+    'writel 0x40007060 0x20002000' \
+    'writel 0x40007000 0x00000001' \
+    'read 0x20001000 0x4' \
+    'writel 0x40007070 0x20020000' \
+    'writel 0x40007074 0x00000000' \
+    'writel 0x40007078 0x00000001' \
+    'writel 0x40007080 0x20002004' \
+    'writel 0x40007000 0x00000001' \
+    'read 0x20001000 0x4' \
+  | qtest_run "$QTEST_TIMEOUT" sf32lb58x -display none -serial none \
+        -accel qtest)
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check 0x00f800f8 "L0 被激活（ACTIVE 在 bit29）"
+check 0xe007e007 "L1 参与合成"
+
+# L2 的旋转：同一组寄存器在 56x 下没有 L2 变换，58x 的 ROT_M/SCALE_INIT 在
+# 0xfc/0x108。期望值与 [8c] 的 90 度旋转一致。
+out=$(printf '%s\n' \
+    'write 0x20002000 0x8 0x00f8e0071f00ffff' \
+    'writel 0x40007018 0x00000080' \
+    'writel 0x40007010 0x00000000' \
+    'writel 0x40007014 0x00040004' \
+    'writel 0x40007090 0x20040000' \
+    'writel 0x40007094 0x00000000' \
+    'writel 0x40007098 0x00040004' \
+    'writel 0x4000709c 0x00010001' \
+    'writel 0x400070a4 0x20002000' \
+    'writel 0x400070a8 0x00000168' \
+    'writel 0x400070b0 0x00010000' \
+    'writel 0x400070b4 0x00010000' \
+    'writel 0x400070bc 0x30000000' \
+    'writel 0x400070fc 0x80040004' \
+    'writel 0x40007100 0x00020002' \
+    'writel 0x40007104 0x00010001' \
+    'writel 0x40007108 0x00000000' \
+    'writel 0x4000710c 0x00000000' \
+    'writel 0x400070d8 0x00000000' \
+    'writel 0x400070dc 0x20003000' \
+    'writel 0x400070e0 0x00000000' \
+    'writel 0x40007000 0x00000001' \
+    'readl 0x20003000' \
+    'readl 0x2000300e' \
+    'readl 0x20003018' \
+  | qtest_run "$QTEST_TIMEOUT" sf32lb58x -display none -serial none \
+        -accel qtest)
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check 0x00100010 "L2 旋转变换生效：背景"
+check 0xf8000010 "L2 旋转变换生效：只有 (3,1) 取到红"
+check 0x00100010 "L2 旋转变换生效：足迹不全的像素不画"
+
+echo
+echo "[58-5] DMAC3 与七个 I2C"
+# 三个 DMA 控制器里 DMAC3 在 LPSYS；MEM2MEM 直接证明它真的搬了字节。
+out=$(printf '%s\n' \
+    'writel 0x20000000 0x04030201' \
+    'writel 0x50001024 0x20000000' \
+    'writel 0x50001028 0x20000010' \
+    'writel 0x50001020 0x00000004' \
+    'writel 0x5000101c 0x000040c3' \
+    'readl 0x20000010' \
+    'readl 0x50001020' \
+    'readl 0x50001024' \
+    'readl 0x50001028' \
+    'readl 0x50001000' \
+  | qtest_run "$QTEST_TIMEOUT" sf32lb58x -display none -serial none \
+        -accel qtest)
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check 0x04030201 "DMAC3 搬到目的内存"
+check 0x0        "CNDTR 减到 0"
+check 0x20000004 "CPAR 按 PINC 前进 4"
+check 0x20000014 "CM0AR 按 MINC 前进 4"
+check 0x70       "DMAC3 置 GIF|TCIF|HTIF（通道 1）"
+
+# 七个 I2C 都建出来了，各自的 SAR 是独立的寄存器。
+out=$(printf '%s\n' \
+    'writel 0x4001c014 0x11' 'readl 0x4001c014' \
+    'writel 0x4001d014 0x22' 'readl 0x4001d014' \
+    'writel 0x40022014 0x33' 'readl 0x40022014' \
+    'writel 0x4002f014 0x44' 'readl 0x4002f014' \
+    'writel 0x5000c014 0x55' 'readl 0x5000c014' \
+    'writel 0x5000d014 0x66' 'readl 0x5000d014' \
+    'writel 0x5000e014 0x77' 'readl 0x5000e014' \
+  | qtest_run "$QTEST_TIMEOUT" sf32lb58x -display none -serial none \
+        -accel qtest)
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check 0x11 "I2C1 SAR"
+check 0x22 "I2C2 SAR"
+check 0x33 "I2C3 SAR"
+check 0x44 "I2C4 SAR"
+check 0x55 "I2C5 SAR"
+check 0x66 "I2C6 SAR"
+check 0x77 "I2C7 SAR"
+
+echo
+echo "[58-6] exec-base 必须落在 PSRAM1"
+# exec-base 决定 -kernel 装到哪、VTOR 指哪；装到 RAM 或 flash 里都不是这块
+# 板子的启动方式，机器必须拒绝，而不是让镜像落到一个不会被执行的地方。
+msg=$(timeout 5 "$QEMU" -M sf32lb58x,exec-base=0x20000000 -display none \
+      -accel qtest -serial none -qtest stdio </dev/null 2>&1)
+if [ $? -ne 0 ] && echo "$msg" | grep -q "outside the MPI1 PSRAM"; then
+    printf '  [PASS] %-40s\n' "exec-base 越界被拒绝"
+else
+    printf '  [FAIL] %-40s 实际 %s\n' "exec-base 越界被拒绝" "$msg"
+    FAILED=$((FAILED + 1))
+fi
+
+echo
+echo "[58-7] DSI：主机/PHY 状态与 DPI_EN 帧入口"
+# DSI PHY 的 BIAS_CAL.DONE（0x58 的 bit9）是 HAL_DSI_Init 的等待点，模型
+# 必须让它置位；同时不能把写进去的其它位冲掉。主机侧 CMD_PKT_STAT 的
+# idle 位（0/2/7/9）和 PHY_STAT/INT_STAT 决定 HAL 的轮询能走完。
+out=$(printf '%s\n' \
+    'writel 0x4001f058 0x00000100' \
+    'readl 0x4001f058' \
+    'writel 0x4001e030 0xffffffff' \
+    'readl 0x4001e030' \
+    'readl 0x4001e06c' \
+    'readl 0x4001e074' \
+    'readl 0x4001e078' \
+  | qtest_run "$QTEST_TIMEOUT" sf32lb58x -display none -serial none \
+        -accel qtest)
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check 0x300 "PHY BIAS_CAL：保留写入位并置 DONE"
+check 0x285 "CMD_PKT_STAT：恒为 idle（bit0|2|7|9）"
+check 0x0   "PHY_STAT 无错误"
+check 0x0   "INT_STAT1 无中断"
+check 0x0   "INT_STAT2 无中断"
+
+# DSI video 面板没有独立的面板设备，帧由 DPI_CTRL.DPI_EN 启动，不是
+# COMMAND.START；这里钉住这个入口和 EOF/DPIL 的两个视图。尺寸要走
+# DPI_IF_CONF4（HAW 在 bit16、VAH 在 bit0）只能从显示面看，qtest 看不到，
+# 由 verify-sifli.sh 第 18 项用真实固件的 screendump 覆盖。
+out=$(printf '%s\n' \
+    'writel 0x40008080 0x0000001c' \
+    'writel 0x400080b4 0x00040002' \
+    'writel 0x4000800c 0x00000005' \
+    'writel 0x20000000 0x001f001f' \
+    'writel 0x4000801c 0x10008000' \
+    'writel 0x40008020 0x00000000' \
+    'writel 0x40008024 0x00000003' \
+    'writel 0x4000802c 0x20000000' \
+    'writel 0x400080bc 0x00000001' \
+    'readl 0x40008008' \
+    'writel 0x40008008 0x00000005' \
+    'readl 0x40008008' \
+  | qtest_run "$QTEST_TIMEOUT" sf32lb58x -display none -serial none \
+        -accel qtest)
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check 0x50005 "DPI_EN 发帧：EOF_STAT|DPIL_STAT 及两个 RAW"
+check 0x0     "清掉 EOF|DPIL 后 IRQ 归零"
+}
+
+case "$SERIES" in
+52x)
+    qtest_52x
+    qtest_cross
+    qtest_52x_ext
+    ;;
+56x)
+    qtest_cross
+    qtest_56x
+    ;;
+57x)
+    qtest_57x
+    ;;
+58x)
+    qtest_58x
+    ;;
+all)
+    qtest_52x
+    qtest_cross
+    qtest_56x
+    qtest_52x_ext
+    qtest_57x
+    qtest_58x
+    ;;
+*)
+    echo "未知系列 '$SERIES'，可选：52x 56x 57x 58x all" >&2
+    exit 2
+    ;;
+esac
+
 
 echo
 if [ "$FAILED" -eq 0 ]; then

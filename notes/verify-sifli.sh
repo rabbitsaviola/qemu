@@ -16,6 +16,10 @@
 #   SIFLI_EZIP_TOOL   宿主的 ezip 解码器（私有格式要用）
 #   SIFLI_EPIC_FW     EPIC 例程固件；传 "-" 跳过那一项
 #   SIFLI_EPIC56_FW   56x EPIC 例程固件；传 "-" 跳过那一项
+#   SIFLI_EPIC57_FW   57x EPIC 例程固件；传 "-" 跳过那一项
+#   SIFLI_EPIC58_FW   58x EPIC 例程固件；传 "-" 跳过那一项
+#   SIFLI_EPD57_FW    57x 墨水屏例程固件；传 "-" 跳过那一项
+#   SIFLI_DSI58_FW    58x DSI 例程固件；传 "-" 跳过那一项
 #   SIFLI_ARM_NM      arm-none-eabi-nm（要从固件里读 buffer2 的地址）
 #   SIFLI_RTDRV_FW    rt_driver 例程固件（触控中断链）；传 "-" 跳过那一项
 
@@ -51,7 +55,7 @@ echo
 echo "[2] machine 可见性 —— 两个二进制都要有"
 for bin in qemu-system-arm qemu-system-aarch64; do
     [ -x "$BUILD/$bin" ] || { skip "$bin 不存在"; continue; }
-    for m in sf32lb52x sf32lb56x; do
+    for m in sf32lb52x sf32lb56x sf32lb57x sf32lb58x; do
         if "$BUILD/$bin" -M help 2>&1 | grep -q "^$m"; then
             pass "$bin 能看到 $m"
         else
@@ -200,6 +204,96 @@ EOF
     fi
     rm -f "$err"
 fi
+
+# 58x: the raw image is loaded at exec-base and executes from PSRAM1. Flash is
+# a separate MPI4 window whose alias must stay clear of both PSRAMs, and an
+# exec-base outside PSRAM1 has to be refused rather than loaded somewhere the
+# CPU never fetches from.
+if [ -x "$BUILD/qemu-system-arm" ]; then
+    err=$(mktemp)
+    bad=""
+    while IFS='|' read -r args want; do
+        timeout 5 "$BUILD/qemu-system-arm" -M "sf32lb58x,$args" \
+            -accel qtest -display none -serial none -qtest stdio \
+            </dev/null >/dev/null 2>"$err"
+        rc=$?
+        if [ "$rc" -eq 124 ]; then
+            bad="$bad$args 没被拒绝（qemu 一直跑着）; "
+        elif ! grep -qF "$want" "$err"; then
+            bad="$bad$args 退出 $rc，没报 “$want”：$(tail -1 "$err"); "
+        fi
+    done <<'EOF'
+exec-base=0x20000000|outside the MPI1 PSRAM
+exec-base=0x61000000|outside the MPI1 PSRAM
+flash-base=0x10000000|overlaps a PSRAM mapping
+flash-base=0x12000000|overlaps a PSRAM mapping
+EOF
+    if [ -z "$bad" ]; then
+        f=$(mktemp)
+        printf '\x44\x33\x22\x11' > "$f"
+        probe=$(printf 'readl 0x60000000\nreadl 0x10000000\nreadl 0xe000ed08\n' | \
+            timeout 5 "$BUILD/qemu-system-arm" -M sf32lb58x \
+                -accel qtest -display none -serial none -qtest stdio \
+                -kernel "$f" 2>/dev/null)
+        rm -f "$f"
+        got=$(printf '%s\n' "$probe" | grep '^OK 0x' \
+              | sed 's/^OK 0x0*//' | tr '\n' ' ')
+        if [ "$got" != "11223344 11223344 60000000 " ]; then
+            bad="exec-base 的镜像没落到 PSRAM1（读到：${got:-无}）"
+        fi
+    fi
+    if [ -n "$bad" ]; then
+        fail "58x 启动参数：$bad"
+    else
+        pass "58x exec-base 限于 PSRAM1，flash 与两个 PSRAM 的别名互不重叠"
+    fi
+    rm -f "$err"
+fi
+
+# 58x's I2C4 is the one interrupt that moves relative to 57x: the SDK gives
+# it 115, while 57x has 78. The acceptance firmware does not open the touch
+# controller, so no frame or console check can see the line; compare the
+# model's macro with the SDK's register.h instead of trusting the copied
+# neighbouring series.
+sdk_reg=$HOME/code/sifli-sdk/drivers/cmsis/sf32lb58x/register.h
+model_hdr=$SRC/include/hw/arm/sf32lb58x.h
+if [ -f "$sdk_reg" ] && [ -f "$model_hdr" ]; then
+    sdk_irq=$(grep -m1 'I2C4_IRQn' "$sdk_reg" \
+              | sed -n 's/.*= *\([0-9]\+\).*/\1/p')
+    model_irq=$(grep -m1 'SF32LB58X_IRQ_I2C4' "$model_hdr" | awk '{print $NF}')
+    if [ -n "$sdk_irq" ] && [ "$sdk_irq" = "$model_irq" ]; then
+        pass "58x I2C4 IRQ = $model_irq，与 SDK register.h 一致"
+    else
+        fail "58x I2C4 IRQ：模型 ${model_irq:-?}，SDK ${sdk_irq:-?}"
+    fi
+else
+    skip "没有 SDK register.h 或模型头，跳过 58x I2C4 IRQ 对照"
+fi
+
+# 57x: flash is MPI3 (0x14000000), and PSRAM sits on both MPI1 and MPI2. A
+# flash-base whose CBUS range walks into either PSRAM window, or whose SBUS
+# alias would wrap 32 bits, has to be refused.
+if [ -x "$BUILD/qemu-system-arm" ]; then
+    err=$(mktemp)
+    bad=""
+    for base in 0x10000000 0x107fffff 0x12000000 0xc0000000; do
+        timeout 5 "$BUILD/qemu-system-arm" -M "sf32lb57x,flash-base=$base" \
+            -accel qtest -display none -serial none -qtest stdio \
+            </dev/null >/dev/null 2>"$err"
+        rc=$?
+        if [ "$rc" -eq 124 ]; then
+            bad="$bad$base 没被拒绝（qemu 一直跑着）; "
+        elif ! grep -qF "overlaps a PSRAM mapping" "$err"; then
+            bad="$bad$base 退出 $rc，没报重叠：$(tail -1 "$err"); "
+        fi
+    done
+    if [ -n "$bad" ]; then
+        fail "57x 启动参数：$bad"
+    else
+        pass "57x flash-base 与任一 PSRAM 的视图冲突被拒绝"
+    fi
+    rm -f "$err"
+fi
 echo
 
 # ------------------------------------------------------- 3. 格式（checkpatch）
@@ -210,6 +304,12 @@ hw/arm/sf32lb52x-periph.c
 hw/arm/sf32lb56x-periph.c
 hw/arm/sifli-sf32lb56x.c
 include/hw/arm/sf32lb56x.h
+hw/arm/sifli-sf32lb57x.c
+include/hw/arm/sf32lb57x.h
+hw/arm/sf32lb57x-periph.c
+hw/arm/sifli-sf32lb58x.c
+include/hw/arm/sf32lb58x.h
+hw/arm/sf32lb58x-periph.c
 hw/char/sifli-usart.c
 include/hw/char/sifli-usart.h
 hw/dma/sifli-dma.c
@@ -1256,6 +1356,384 @@ else
         fail "触控设备开了，但中断没来（没看到 'Touch down [120,200]'）。串口最后几行："
         echo "$out" | tail -6 | sed 's/^/         /'
     fi
+fi
+echo
+
+# ------------------------------------- 15/16. 真实板子固件：57x / 58x EPIC
+# 两块验收板的屏都是 QSPI 的 CO5300（390x450），所以带 -device sifli-lcd-panel，
+# 走 LCDC 的命令/帧路径而不是 56x 的 ramless。启动路径各有一块 52x/56x 不需要
+# 的模型（peripherals.md §12.8）：57x 先做 BT_MAC 的 RC 标定、EFUSEC 的 PKGID
+# 和 MPI 的 OPSRAM 校准；58x 从 PSRAM1 取向量，并把 RETM 的 veneer 拷进去。
+# 缺任何一块，串口都会出现断言或停在半路，到不了 "draw_rect_async called"。
+#
+# 像素从 buffer2 的符号地址读，和 [11] 同一套采样点：例程把同一块 390x450 的
+# 输出铺给 LCD，EPIC 混合结果先落在 buffer2；57x 的 buffer2 在 PSRAM1，
+# 58x 的在 PSRAM2（都是链接期定的，从符号表读）。
+epic_qspi_series() {
+    local machine=$1 fw=$2 label=$3
+    local buf2 row=780 ser monout fifo qpid got bad x y want what have_val
+    local -a have
+
+    buf2=$("$ARM_NM" "$fw" 2>/dev/null | awk '$3 == "buffer2" {print $1}')
+    if [ -z "$buf2" ]; then
+        fail "$label：读不到 buffer2 的地址"
+        return
+    fi
+
+    ser=$(mktemp)
+    monout=$(mktemp)
+    fifo=$(mktemp -u)
+    mkfifo "$fifo"
+
+    exec 3<>"$fifo"
+    timeout 180 "$BUILD/qemu-system-arm" -M "$machine" \
+        -device sifli-lcd-panel -display none \
+        -serial "file:$ser" -monitor stdio \
+        -kernel "$fw" < "$fifo" > "$monout" 2>&1 &
+    qpid=$!
+
+    for _ in $(seq 1 1200); do
+        grep -q 'draw_rect_async called' "$ser" 2>/dev/null && break
+        grep -q 'EPIC blend failed' "$ser" 2>/dev/null && break
+        kill -0 "$qpid" 2>/dev/null || break
+        sleep 0.1
+    done
+
+    {
+        printf 'stop\n'
+        while read -r x y want what; do
+            [ -n "$x" ] || continue
+            printf 'xp /1wx 0x%08x\n' $(( 0x$buf2 + y * row + x * 2 ))
+        done <<'EOF'
+10  10  0x00000000 画布（左上角）
+260 60  0x00000000 画布（右边）
+74  74  0x00100010 只有前景 —— alpha 128 的蓝
+198 74  0x00100010 只有前景（右边缘）
+240 124 0x80008000 只有背景 —— alpha 128 的红
+148 196 0x80008000 只有背景（下边缘）
+150 124 0x80088008 前景与背景重叠处
+EOF
+        printf 'quit\n'
+    } >&3
+
+    wait "$qpid" 2>/dev/null
+    exec 3>&-
+    rm -f "$fifo"
+
+    got=$(sed 's/\x1b\[[0-9;]*m//g' "$monout" \
+              | grep -o '^00000000[0-9a-f]*: 0x[0-9a-f]*' | awk '{print $2}')
+    rm -f "$monout"
+    mapfile -t have <<< "$got"
+
+    bad=""
+    for m in 'HAL_EPIC_Init ok' 'Starting EPIC blend demo...' \
+             'EPIC blend succeeded' 'Found lcd co5300 id:331100h' \
+             'LCD Info: Width=390, Height=450, BPP=16' \
+             'draw_rect_async called'; do
+        grep -qF "$m" "$ser" 2>/dev/null || bad="$bad; 串口没看到 \"$m\""
+    done
+    if grep -qE 'Assertion failed|HAL_AssertFailed|fatal error|hard fault' \
+            "$ser" 2>/dev/null; then
+        bad="$bad; 串口出现断言/异常"
+    fi
+
+    if [ -n "$bad" ]; then
+        fail "$label 启动不对：$bad。串口最后几行："
+        sed 's/\x1b\[[0-9;]*m//g' "$ser" | tail -6 | sed 's/^/         /'
+        rm -f "$ser"
+        return
+    fi
+
+    bad=""
+    local i=0
+    while read -r x y want what; do
+        [ -n "$x" ] || continue
+        have_val=${have[$i]-}
+        [ "$have_val" = "$want" ] || \
+            bad="$bad; $what 期望 $want 实际 ${have_val:-<读不到>}"
+        i=$((i + 1))
+    done <<'EOF'
+10  10  0x00000000 画布（左上角）
+260 60  0x00000000 画布（右边）
+74  74  0x00100010 只有前景 —— alpha 128 的蓝
+198 74  0x00100010 只有前景（右边缘）
+240 124 0x80008000 只有背景 —— alpha 128 的红
+148 196 0x80008000 只有背景（下边缘）
+150 124 0x80088008 前景与背景重叠处
+EOF
+
+    if [ -z "$bad" ]; then
+        pass "$label：启动、认屏并画出 7 个采样点"
+    else
+        fail "$label 混合结果不对：$bad。串口最后几行："
+        sed 's/\x1b\[[0-9;]*m//g' "$ser" | tail -4 | sed 's/^/         /'
+    fi
+    rm -f "$ser"
+}
+
+echo "[15] 真实板子固件（sf32lb57-dpi-hdk_n16r8_qspi epic）"
+EPIC57_FW=${SIFLI_EPIC57_FW:-$HOME/code/sifli-sdk/example/hal/epic/project/build_sf32lb57-dpi-hdk_n16r8_qspi_hcpu/main.elf}
+if [ "$EPIC57_FW" = "-" ]; then
+    skip "按要求跳过"
+elif [ ! -f "$EPIC57_FW" ]; then
+    skip "固件不存在，先用 scons 构建：$EPIC57_FW"
+elif ! command -v "$ARM_NM" >/dev/null 2>&1; then
+    skip "找不到 $ARM_NM —— 输出 buffer 的地址要从固件符号表里读"
+else
+    epic_qspi_series sf32lb57x "$EPIC57_FW" "57x EPIC"
+fi
+echo
+
+echo "[16] 真实板子固件（sf32lb58-lcd_n16r32n1_qspi epic）"
+EPIC58_FW=${SIFLI_EPIC58_FW:-$HOME/code/sifli-sdk/example/hal/epic/project/build_sf32lb58-lcd_n16r32n1_qspi_hcpu/main.elf}
+if [ "$EPIC58_FW" = "-" ]; then
+    skip "按要求跳过"
+elif [ ! -f "$EPIC58_FW" ]; then
+    skip "固件不存在，先用 scons 构建：$EPIC58_FW"
+elif ! command -v "$ARM_NM" >/dev/null 2>&1; then
+    skip "找不到 $ARM_NM —— 输出 buffer 的地址要从固件符号表里读"
+else
+    epic_qspi_series sf32lb58x "$EPIC58_FW" "58x EPIC"
+fi
+echo
+
+# --------------------------------- 17/18. 真实板子固件：57x EPD / 58x DSI
+# 这两条显示接口和 QSPI/DPI 的区别在模型侧各有一处不可省的行为：
+#   - EPD 的 EOF 不能同步产生（驱动在回调里重入 HAL、HAL 仍持锁），
+#     所以帧完成由 1 ms 的虚拟定时器交付；
+#   - DSI video 没有独立面板设备，宽度和高度从 DPI_IF_CONF4 的 HAW/VAH
+#     取，而不是等 -device 报。
+# EPD 也没有 QSPI 面板设备可挂：它的 ID 是驱动常量，几何来自 TCON，所以
+# 第 17 项的命令行只有 machine 和 -kernel。两条都用 screendump 的像素验收：
+# 寄存器回读在 qtest 里已经盖过，这里要证明真实固件的帧真的画到了屏上，
+# 尺寸也来自固件写的那几个寄存器。
+#
+# 构建：
+#   cd <SDK>/example/hal/epic/project
+#   scons --board=sf32lb57-dpi-hdk_n16r8_epd_hcpu -j8
+#   scons --board=sf32lb58-lcd_n16r32n1_dsi_hcpu -j8
+
+# ppm_expect <ppm> <w> <h> <x,y,r,g,b,label>...
+# 打印 pass，或第一处不符。行距按 pixman 的 4 字节对齐处理，同 [8]/[12]。
+ppm_expect() {
+    python3 - "$@" <<'PY'
+import sys
+
+path = sys.argv[1]
+want_w, want_h = int(sys.argv[2]), int(sys.argv[3])
+try:
+    raw = open(path, 'rb').read()
+except OSError:
+    print('没有截到图')
+    sys.exit()
+if raw[:2] != b'P6':
+    print('不是 P6 PPM')
+    sys.exit()
+
+i, tok = 2, []
+while len(tok) < 3:
+    while raw[i:i + 1].isspace():
+        i += 1
+    if raw[i:i + 1] == b'#':
+        while raw[i:i + 1] and raw[i:i + 1] != b'\n':
+            i += 1
+        continue
+    j = i
+    while raw[j:j + 1] and not raw[j:j + 1].isspace():
+        j += 1
+    if j == i:
+        print('PPM 头解析失败')
+        sys.exit()
+    tok.append(int(raw[i:j]))
+    i = j
+i += 1
+w, h = tok[0], tok[1]
+
+tight, aligned = w * 3, (w * 3 + 3) & ~3
+if len(raw) - i == tight * h:
+    pitch = tight
+elif len(raw) - i == aligned * h:
+    pitch = aligned
+else:
+    print('PPM 数据长度对不上')
+    sys.exit()
+
+if (w, h) != (want_w, want_h):
+    print('尺寸是 %dx%d，期望 %dx%d' % (w, h, want_w, want_h))
+    sys.exit()
+
+def px(x, y):
+    o = i + y * pitch + x * 3
+    return tuple(raw[o:o + 3])
+
+for spec in sys.argv[4:]:
+    xs, ys, rs, gs, bs, what = spec.split(',', 5)
+    x, y, want = int(xs), int(ys), (int(rs), int(gs), int(bs))
+    have = px(x, y)
+    if have != want:
+        print('%s：(%d,%d) 是 %s，期望 %s' % (what, x, y, have, want))
+        sys.exit()
+print('pass')
+PY
+}
+
+echo "[17] 真实板子固件（sf32lb57-dpi-hdk_n16r8_epd 墨水屏）"
+EPD57_FW=${SIFLI_EPD57_FW:-$HOME/code/sifli-sdk/example/hal/epic/project/build_sf32lb57-dpi-hdk_n16r8_epd_hcpu/main.elf}
+if [ "$EPD57_FW" = "-" ]; then
+    skip "按要求跳过"
+elif [ ! -f "$EPD57_FW" ]; then
+    skip "固件不存在，先用 scons 构建：$EPD57_FW"
+elif ! command -v nc >/dev/null 2>&1 || ! nc -h 2>&1 | grep -q -- '-U'; then
+    skip "没有支持 -U 的 nc，发不了 screendump 给 monitor"
+elif ! command -v python3 >/dev/null 2>&1; then
+    skip "没有 python3，解不了 PPM"
+else
+    ser=$(mktemp)
+    sock=$(mktemp -u)
+    log=$(mktemp)
+    ppm=$(mktemp -u).ppm
+
+    timeout 180 "$BUILD/qemu-system-arm" -M sf32lb57x \
+        -display none -serial "file:$ser" \
+        -monitor unix:$sock,server=on,wait=off \
+        -kernel "$EPD57_FW" > "$log" 2>&1 &
+    qpid=$!
+
+    for _ in $(seq 1 1500); do
+        grep -q 'draw_rect_async called' "$ser" 2>/dev/null && break
+        grep -q 'EPIC blend failed' "$ser" 2>/dev/null && break
+        kill -0 "$qpid" 2>/dev/null || break
+        sleep 0.1
+    done
+
+    # 32 帧波形刷新一帧接一帧，像素要等 EOF 定时器推到那一帧才出现，
+    # 所以轮询到颜色对上为止，不固定 sleep。
+    got=""
+    for _ in $(seq 1 20); do
+        rm -f "$ppm"
+        printf 'screendump %s\n' "$ppm" | timeout 10 nc -U -q 1 "$sock" \
+            >/dev/null 2>&1
+        for _ in $(seq 1 30); do
+            [ -s "$ppm" ] && break
+            sleep 0.1
+        done
+        got=$(ppm_expect "$ppm" 1032 758 \
+            '10,10,0,0,0,画布（左上角）' \
+            '260,60,0,0,0,画布（右边）' \
+            '74,74,0,0,0,只有前景' \
+            '240,124,33,32,33,只有背景 —— 4-bit 灰阶 2' \
+            '148,196,33,32,33,只有背景（下边缘）' \
+            '150,124,33,32,33,前景与背景重叠处' 2>&1)
+        [ "$got" = pass ] && break
+        sleep 0.2
+    done
+
+    kill "$qpid" 2>/dev/null
+    wait "$qpid" 2>/dev/null
+    rm -f "$sock"
+
+    bad=""
+    for m in 'HAL_EPIC_Init ok' 'Starting EPIC blend demo...' \
+             'EPIC blend succeeded' 'Found lcd epd_opm060da id:19386h' \
+             'LCD Info: Width=1032, Height=758, BPP=0' \
+             'Done. Start to flush total_frames = 32' \
+             'draw_rect_async called'; do
+        grep -qF "$m" "$ser" 2>/dev/null || bad="$bad; 串口没看到 \"$m\""
+    done
+    # Take 是 EPD 驱动的 EOF 回调在数波形帧：定时器没交付就不会有它，
+    # 屏上也不会翻到下一帧。
+    grep -q 'ISR: Take ' "$ser" 2>/dev/null || \
+        bad="$bad; 串口没看到 EPD 的 \"ISR: Take\""
+    if grep -qE 'Assertion failed|HAL_AssertFailed|fatal error|hard fault' \
+            "$ser" 2>/dev/null; then
+        bad="$bad; 串口出现断言/异常"
+    fi
+
+    if [ "$got" = pass ] && [ -z "$bad" ]; then
+        pass "1032x758 墨水屏帧画到屏上，TCON 几何与灰阶采样点对"
+    else
+        fail "57x EPD 帧不对：${got}${bad}"
+        sed 's/\x1b\[[0-9;]*m//g' "$ser" | tail -4 | sed 's/^/         /'
+    fi
+    rm -f "$ser" "$log" "$ppm"
+fi
+echo
+
+echo "[18] 真实板子固件（sf32lb58-lcd_n16r32n1_dsi DSI 屏）"
+DSI58_FW=${SIFLI_DSI58_FW:-$HOME/code/sifli-sdk/example/hal/epic/project/build_sf32lb58-lcd_n16r32n1_dsi_hcpu/main.elf}
+if [ "$DSI58_FW" = "-" ]; then
+    skip "按要求跳过"
+elif [ ! -f "$DSI58_FW" ]; then
+    skip "固件不存在，先用 scons 构建：$DSI58_FW"
+elif ! command -v nc >/dev/null 2>&1 || ! nc -h 2>&1 | grep -q -- '-U'; then
+    skip "没有支持 -U 的 nc，发不了 screendump 给 monitor"
+elif ! command -v python3 >/dev/null 2>&1; then
+    skip "没有 python3，解不了 PPM"
+else
+    ser=$(mktemp)
+    sock=$(mktemp -u)
+    log=$(mktemp)
+    ppm=$(mktemp -u).ppm
+
+    # 不挂 -device sifli-lcd-panel：DSI 面板在 DSI 总线上，没有 QSPI 设备
+    # 可挂；控制器要从 DPI_IF_CONF4 自己拿到 800x1280。
+    timeout 180 "$BUILD/qemu-system-arm" -M sf32lb58x \
+        -display none -serial "file:$ser" \
+        -monitor unix:$sock,server=on,wait=off \
+        -kernel "$DSI58_FW" > "$log" 2>&1 &
+    qpid=$!
+
+    for _ in $(seq 1 1500); do
+        grep -q 'draw_rect_async called' "$ser" 2>/dev/null && break
+        grep -q 'EPIC blend failed' "$ser" 2>/dev/null && break
+        kill -0 "$qpid" 2>/dev/null || break
+        sleep 0.1
+    done
+
+    got=""
+    for _ in $(seq 1 20); do
+        rm -f "$ppm"
+        printf 'screendump %s\n' "$ppm" | timeout 10 nc -U -q 1 "$sock" \
+            >/dev/null 2>&1
+        for _ in $(seq 1 30); do
+            [ -s "$ppm" ] && break
+            sleep 0.1
+        done
+        got=$(ppm_expect "$ppm" 800 1280 \
+            '10,10,0,0,0,画布（左上角）' \
+            '260,60,0,0,0,画布（右边）' \
+            '74,74,0,0,132,只有前景 —— alpha 128 的蓝' \
+            '198,74,0,0,132,只有前景（右边缘）' \
+            '240,124,132,0,0,只有背景 —— alpha 128 的红' \
+            '148,196,132,0,0,只有背景（下边缘）' \
+            '150,124,132,0,66,前景与背景重叠处' 2>&1)
+        [ "$got" = pass ] && break
+        sleep 0.2
+    done
+
+    kill "$qpid" 2>/dev/null
+    wait "$qpid" 2>/dev/null
+    rm -f "$sock"
+
+    bad=""
+    for m in 'HAL_EPIC_Init ok' 'Starting EPIC blend demo...' \
+             'EPIC blend succeeded' 'Found lcd jd9365da id:8000h' \
+             'LCD Info: Width=800, Height=1280, BPP=24' \
+             'draw_rect_async called'; do
+        grep -qF "$m" "$ser" 2>/dev/null || bad="$bad; 串口没看到 \"$m\""
+    done
+    if grep -qE 'Assertion failed|HAL_AssertFailed|fatal error|hard fault' \
+            "$ser" 2>/dev/null; then
+        bad="$bad; 串口出现断言/异常"
+    fi
+
+    if [ "$got" = pass ] && [ -z "$bad" ]; then
+        pass "800x1280 DSI 帧画到屏上，DPI_IF_CONF4 几何与采样点颜色对"
+    else
+        fail "58x DSI 帧不对：${got}${bad}"
+        sed 's/\x1b\[[0-9;]*m//g' "$ser" | tail -4 | sed 's/^/         /'
+    fi
+    rm -f "$ser" "$log" "$ppm"
 fi
 echo
 

@@ -10,7 +10,7 @@
 | 文件 | 用途 |
 |---|---|
 | `build-sifli.sh` | 本地构建（configure 过就跳过，日常只跑 ninja） |
-| `verify-sifli.sh` | 一条命令跑完十五项检查，退出码可直接进 CI |
+| `verify-sifli.sh` | 一条命令跑完十九项检查，退出码可直接进 CI |
 | `qtest-sifli.sh` | 单独验外设写路径，被 verify 的第 7 项调用 |
 | `qtest-touch.py` | `qtest-sifli.sh` 的第 [17] 项：触控链，要 qtest 和 QMP 交错 |
 | `peripherals.md` | 外设模型是怎么设计的、怎么加新的 |
@@ -285,6 +285,73 @@ screendump 照样有东西可截（面板不在时 LCDC 的 console 仍在），
 `verify-sifli.sh` 第 12 项会自动跑这一遍，并在串口里找
 `draw_core timeout` / `lcd_timeout_error` / `Assertion failed`；出现任何一个都
 算失败。固件路径用 `SIFLI_EPIC56_FW=` 覆盖，传 `-` 跳过。
+
+#### 57x / 58x 示例固件 —— QSPI 屏与各自的启动路径
+
+同一个 `example/hal/epic` 换 57x/58x 板子编。两块的屏都是 QSPI 的 CO5300，
+所以要带 `-device sifli-lcd-panel`；57x 的 LCDC 用前移后的寄存器块，58x 用
+52x 的，EPIC 分别是第三套位域和 56x 位域。
+
+```bash
+cd <SDK>/example/hal/epic/project
+scons --board=sf32lb57-dpi-hdk_n16r8_qspi_hcpu -j8
+scons --board=sf32lb58-lcd_n16r32n1_qspi_hcpu -j8
+
+cd ~/build-sifli
+timeout 120 ./qemu-system-arm -M sf32lb57x \
+  -device sifli-lcd-panel -display none -serial file:/tmp/epic57.log \
+  -kernel <SDK>/example/hal/epic/project/build_sf32lb57-dpi-hdk_n16r8_qspi_hcpu/main.elf
+timeout 120 ./qemu-system-arm -M sf32lb58x \
+  -device sifli-lcd-panel -display none -serial file:/tmp/epic58.log \
+  -kernel <SDK>/example/hal/epic/project/build_sf32lb58-lcd_n16r32n1_qspi_hcpu/main.elf
+```
+
+两边的串口都应出现：
+
+```
+HAL_EPIC_Init ok
+Starting EPIC blend demo...
+EPIC blend succeeded
+Found lcd co5300 id:331100h
+LCD Info: Width=390, Height=450, BPP=16
+draw_rect_async called
+```
+
+出现 `Assertion failed` / `HAL_AssertFailed` 即失败。57x 在控制台初始化之前
+要先过 BT_MAC 的 RC 标定、EFUSEC 的 PKGID 和 MPI 的 OPSRAM 校准；58x 要从
+PSRAM1 取向量、并把 RETM 的 veneer 拷进去（`peripherals.md` §12.8）。固件路径
+用 `SIFLI_EPIC57_FW=` / `SIFLI_EPIC58_FW=` 覆盖，传 `-` 跳过。
+
+#### 57x EPD / 58x DSI —— 另外两条显示路径
+
+57x 的墨水屏板用 `epd_opm060da`（`LCD_CONF` 接口 8，尺寸来自 TCON），58x 的
+DSI 板用 `jd9365da`（接口 7，尺寸来自 `DPI_IF_CONF4`）。两条的模型差异见
+`peripherals.md` §9.7/§9.8。
+
+```bash
+cd <SDK>/example/hal/epic/project
+scons --board=sf32lb57-dpi-hdk_n16r8_epd_hcpu -j8
+scons --board=sf32lb58-lcd_n16r32n1_dsi_hcpu -j8
+
+cd ~/build-sifli
+timeout 180 ./qemu-system-arm -M sf32lb57x \
+  -display none -serial file:/tmp/epd57.log \
+  -kernel <SDK>/example/hal/epic/project/build_sf32lb57-dpi-hdk_n16r8_epd_hcpu/main.elf
+# DSI 屏不在 QSPI 上，也不能加 -device sifli-lcd-panel
+timeout 180 ./qemu-system-arm -M sf32lb58x \
+  -display none -serial file:/tmp/dsi58.log \
+  -kernel <SDK>/example/hal/epic/project/build_sf32lb58-lcd_n16r32n1_dsi_hcpu/main.elf
+```
+
+EPD 串口应出现 `Found lcd epd_opm060da id:19386h`、
+`LCD Info: Width=1032, Height=758, BPP=0`、
+`Done. Start to flush total_frames = 32`、`draw_rect_async called`，以及逐帧
+推进的 `ISR: Take`；screendump 是 1032×758，红色区域为灰阶 2
+（`(33,32,33)`）。DSI 串口应出现 `Found lcd jd9365da id:8000h`、
+`LCD Info: Width=800, Height=1280, BPP=24`、`draw_rect_async called`；
+screendump 是 800×1280，blend 采样点为 `(0,0,132)`、`(132,0,0)`、
+`(132,0,66)`。出现断言即失败。固件路径用 `SIFLI_EPD57_FW=` /
+`SIFLI_DSI58_FW=` 覆盖，传 `-` 跳过。
 
 #### 56x tick 双路 —— HCLK / FREQ_SCALING
 
@@ -734,40 +801,47 @@ SIFLI_REAL_FW=- bash notes/verify-sifli.sh       # 跳过固件那一项
 
 第 10、11 项各自要一个例程固件，路径不合适就用 `SIFLI_EZIP_FW=` / `SIFLI_EPIC_FW=`
 覆盖（`SIFLI_EZIP_TOOL=` 指宿主的 `ezip_linux`）；第 12 项要 56x 的 EPIC 固件，
-用 `SIFLI_EPIC56_FW=` 覆盖；第 13 项要两份 56x tick 固件，用
-`SIFLI_TICK56_FW_HCLK=` / `SIFLI_TICK56_FW_REFCLK=` 覆盖；第 14 项（触控）要
-rt_driver 固件，用 `SIFLI_RTDRV_FW=` 覆盖。固件或工具不在就整项 `[SKIP]`，
-不会假装通过。
+用 `SIFLI_EPIC56_FW=` 覆盖；第 15、16 项要 57x/58x 的 EPIC 固件，用
+`SIFLI_EPIC57_FW=` / `SIFLI_EPIC58_FW=` 覆盖；第 17、18 项要 57x EPD 和 58x
+DSI 固件，用 `SIFLI_EPD57_FW=` / `SIFLI_DSI58_FW=` 覆盖；第 13 项要两份 56x
+tick 固件，用 `SIFLI_TICK56_FW_HCLK=` / `SIFLI_TICK56_FW_REFCLK=` 覆盖；第 14
+项（触控）要 rt_driver 固件，用 `SIFLI_RTDRV_FW=` 覆盖。固件或工具不在就整项
+`[SKIP]`，不会假装通过。
 
 `verify-sifli.sh` 到真实板子固件为止。模型本身另有两个脚本，都是同一个口径
 （全过退出码 0，缺资产 `[SKIP]` 不算失败）：
 
 | 脚本 | 段数 | 管什么 |
 |---|---|---|
-| `notes/qtest-sifli.sh` | 38 | 按人写的值敲寄存器，查模型**读写路径**。不需要 SDK，进 CI |
+| `notes/qtest-sifli.sh` | 297 | 按人写的值敲寄存器，查模型**读写路径**。不需要 SDK，进 CI |
 | `notes/realboard/run.sh` | 3 场景 | 真实板子固件，查 **HAL 自己算出来的寄存器**对不对。见 §2② |
 
 ```bash
-SIFLI_QEMU_BUILD=~/build-sifli bash notes/qtest-sifli.sh
+SIFLI_QEMU_BUILD=~/build-sifli bash notes/qtest-sifli.sh      # 全部系列
+SIFLI_QEMU_BUILD=~/build-sifli bash notes/qtest-sifli.sh 57x  # 只跑 57x
 bash notes/realboard/run.sh
 ```
+
+`qtest-sifli.sh` 按 machine 分组：`52x`（含跨系列的 EPIC 对比）、`56x`、`57x`、
+`58x`、`all`（默认）。单系列计数是 52x 201、56x 45、57x 26、58x 33；52x/56x
+那两份含跨系列对比的 8 项，`all` 里只跑一次，合计 297。参数不认识时退出码 2。
 
 qtest 全套约 5 秒。QEMU 的 qtest 会话不认 `quit`：命令跑完后进程也不会退出。
 脚本按"发了几条命令就应收几条 `OK`"判断应答收齐，收齐后 SIGKILL（SIGTERM 在
 带 ezip-tool 的会话上要 25 秒才退）。`SIFLI_QTEST_TIMEOUT` /
 `SIFLI_QTEST_TOOL_TIMEOUT`（默认 1/30 秒）只是模型挂死时的兜底，不要改回 30/90 秒。
 
-十五项检查，全部通过退出码 0，可直接进 CI：
+十九项检查，全部通过退出码 0，可直接进 CI：
 
 | # | 检查 | 性质 |
 |---|---|---|
 | 1 | 两个二进制都编出来了 | |
-| 2 | 两个二进制里 `-M help` 都能看到 sf32lb52x、sf32lb56x；56x 拒绝 `flash-base=0x10000000`；52x 拒绝 MPI1 之外的 flash 与 `mpi1-psram=off` 同用、flash 压进 MPI1、SBUS 别名压 PSRAM、基址超出 PSRAM 的 CBUS 视图，并验证 MPI2 NOR 与 MPI1 PSRAM 同时映射 | |
+| 2 | 两个二进制里 `-M help` 都能看到 sf32lb52x、sf32lb56x、sf32lb57x、sf32lb58x；56x 拒绝 `flash-base=0x10000000`；52x 拒绝 MPI1 之外的 flash 与 `mpi1-psram=off` 同用、flash 压进 MPI1、SBUS 别名压 PSRAM、基址超出 PSRAM 的 CBUS 视图，并验证 MPI2 NOR 与 MPI1 PSRAM 同时映射；57x 拒绝压进任一 PSRAM 的 `flash-base`；58x 拒绝 PSRAM1 之外的 `exec-base` 和与任一 PSRAM 视图重叠的 flash，验证 `-kernel` 经两个视图读到同一份数据，并对照 SDK 钉住 I2C4 的 IRQ=115 | |
 | 3 | checkpatch 0 errors 0 warnings | |
 | 4 | 工作区行尾是 LF（不是 CRLF） | |
 | 5 | 提交带 Signed-off-by 且与 author 一致 | |
 | 6 | 外设区域都映射了，寄存器读回值正确 | 结构性 |
-| 7 | 外设写路径（qtest） | 结构性 |
+| 7 | 外设写路径（qtest，按系列分组） | 结构性 |
 | 8 | 画面真的出去了（写显存 + screendump 解像素） | 结构性 |
 | **9** | **真实板子固件跑到 `main()` 和 msh 提示符** | **真正的验收** |
 | **9b** | **n16r8 固件（代码在 MPI2 NOR）同样跑到 `main()` 和 msh** | **真正的验收** |
@@ -776,6 +850,10 @@ qtest 全套约 5 秒。QEMU 的 qtest 会话不认 `quit`：命令跑完后进�
 | 12 | 56x EPIC 例程：ramless DPI 帧画到屏上，像素对 | 结果正确性 |
 | 13 | 56x 真固件 tick 双路（HCLK / FREQ_SCALING），3 秒约 3000 拍 | 结果正确性 |
 | 14 | rt_driver 例程：注入的触摸经 **GPIO1 → NVIC 84 → ISR** 报出坐标 | 结果正确性 |
+| **15** | **57x EPIC 固件：BT_MAC/EFUSE/MPI 校准后启动，认屏并画出帧** | **真正的验收** |
+| **16** | **58x EPIC 固件：从 PSRAM1 取向量，认屏并画出帧** | **真正的验收** |
+| **17** | **57x EPD 固件：TCON 几何、L8 灰阶与延后一拍 EOF 画到屏上** | **真正的验收** |
+| **18** | **58x DSI 固件：DSI PHY 起来，DPI_IF_CONF4 几何与帧画到屏上** | **真正的验收** |
 
 **第 9 项才是关键。** 第 6–8 项都够不着 HAL：第 6、7 只读几个寄存器，
 **模型写错了照样能过**——`peripherals.md` §12.2 那个 DWT 映射错位的坑就骗过了
@@ -787,7 +865,14 @@ qtest 全套约 5 秒。QEMU 的 qtest 会话不认 `quit`：命令跑完后进�
 第 10–14 项再用例程自带的结果验一遍**算得对不对**。第 12 项另外盖住 56x 独有的
 ramless DPI 帧路径：PTC1 不报帧完成中断的话，固件的 `draw_core()` 会超时断言。
 第 13 项用 `rt_tick` 的墙钟速率钉住 56x 的两条 tick 时钟路径。第 14 项（触控）
-验的是 GPIO1 PA31 → NVIC 84 → ISR 这一跳，见下段。
+验的是 GPIO1 PA31 → NVIC 84 → ISR 这一跳，见下段。第 15、16 项是 57x/58x 的
+验收：它们走的是另外两条启动路径（57x 先做 RC/EFUSE/MPI 校准，58x 从 PSRAM1
+取向量并拷 RETM veneer），任何一块缺失都会在串口出现断言或停在半路，不会
+出现 `EPIC blend succeeded` 和 `draw_rect_async called`。第 17、18 项再看
+两条显示路径：EPD 的尺寸只可能来自 `TCON_IF_CONF3/4`、灰阶只可能来自 L8 的
+低半字节，EOF 晚一拍否则 HAL 断言；DSI 的 PHY 不置 `BIAS_CAL.DONE` 就停在
+`HAL_DSI_Init()`，尺寸只可能来自 `DPI_IF_CONF4`。这两项都用 screendump 的
+具体像素判定，不只看串口。
 
 **第 8 项补的是第 6、7 项够不着的另一半**：寄存器读写对，不等于像素出去了。
 它往显存放一块已知颜色、START、再让 monitor `screendump` 截图，然后解 PPM
@@ -807,13 +892,16 @@ NVIC 的"有外部中断挂起"（`ICSR.ISRPENDING`），但具体**是哪条线
 不跑脚本时手工至少查这几条：
 
 ```
-□ 两个二进制的 -M help 都能看到 sf32lb52x
+□ 两个二进制的 -M help 都能看到 sf32lb52x、sf32lb56x、sf32lb57x、sf32lb58x
 □ -device sifli-lcd-panel 下 screendump 的 PPM 里那块颜色是对的
 □ 真实板子固件能跑出 "Hello world!" 和 msh 提示符（不带 -semihosting）
 □ ezip 例程四句 [EZIP]Output is correct.
 □ epic 例程打 "EPIC blend succeeded"
 □ 56x epic 例程打 "draw_rect_async called"，screendump 里 (60,60) 是蓝
 □ 56x tick 双路：HCLK / FREQ_SCALING 各跑一次，3 秒 rt_tick 差约 3000
+□ 57x/58x epic 例程各打 "Found lcd co5300 id:331100h" 和 "draw_rect_async called"
+□ 57x EPD 例程打 "Found lcd epd_opm060da" 且 screendump 是 1032×758
+□ 58x DSI 例程（不挂面板设备）打 "Found lcd jd9365da" 且 screendump 是 800×1280
 □ checkpatch 0 errors 0 warnings
 □ git ls-files --eol 显示 w/lf（不是 w/crlf）
 □ git diff --stat 只有自己的改动

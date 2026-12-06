@@ -6,10 +6,10 @@ IRQ、寄存器语义见 `peripherals.md`。
 
 ## 快速开始
 
-先准备能跑这两台 machine 的二进制，下面记作 `$QEMU`：
+先准备能跑的二进制，下面记作 `$QEMU`：
 
 ```bash
-QEMU=~/build-sifli-56x/qemu-system-arm     # 换成本地构建
+QEMU=~/build-sifli/qemu-system-arm     # 换成本地构建
 ```
 
 52x（QSPI 面板，板子 `sf32lb52-lcd_a128r16`；固件先按 `build-and-verify.md` 构建）：
@@ -30,15 +30,54 @@ $QEMU -M sf32lb56x -serial stdio -display sdl \
 56x 的 DPI 屏没有 GRAM，LCDC/EPIC/ramless 在 machine 里接好，分辨率内建
 1024×600，不需要 `-device`。
 
+57x（QSPI 屏，板子 `sf32lb57-dpi-hdk_n16r8_qspi`）：
+
+```bash
+$QEMU -M sf32lb57x -device sifli-lcd-panel -serial stdio -display sdl \
+    -kernel <SDK>/example/hal/epic/project/build_sf32lb57-dpi-hdk_n16r8_qspi_hcpu/main.elf
+```
+
+58x（QSPI 屏，板子 `sf32lb58-lcd_n16r32n1_qspi`）：
+
+```bash
+$QEMU -M sf32lb58x -device sifli-lcd-panel -serial stdio -display sdl \
+    -kernel <SDK>/example/hal/epic/project/build_sf32lb58-lcd_n16r32n1_qspi_hcpu/main.elf
+```
+
+58x 的镜像在 MPI4 NOR，从 PSRAM1 执行，所以 `flash-base` 和 `exec-base` 是
+两个属性；默认值就是这块板子的 ptab。
+
+57x 墨水屏（板子 `sf32lb57-dpi-hdk_n16r8_epd`）：没有 QSPI 面板设备，
+接口由固件切到 EPD，ID 是驱动常量，尺寸来自 TCON，命令行只需要 machine。
+
+```bash
+$QEMU -M sf32lb57x -serial stdio -display sdl \
+    -kernel <SDK>/example/hal/epic/project/build_sf32lb57-dpi-hdk_n16r8_epd_hcpu/main.elf
+```
+
+58x DSI 屏（板子 `sf32lb58-lcd_n16r32n1_dsi`）：屏在 DSI 总线上，**不要**挂
+`-device sifli-lcd-panel`，否则控制器会拿面板报的 390×450 当尺寸；分辨率由
+`DPI_IF_CONF4` 给出（800×1280）。
+
+```bash
+$QEMU -M sf32lb58x -serial stdio -display sdl \
+    -kernel <SDK>/example/hal/epic/project/build_sf32lb58-lcd_n16r32n1_dsi_hcpu/main.elf
+```
+
 ## machine 选项
 
-| 属性 | sf32lb52x | sf32lb56x | 说明 |
-|---|---|---|---|
-| `flash-base` | `0x10000000` | `0x14000000` | 启动代码分区的基址（向量表、加载地址） |
-| `flash-size` | 32 MiB | 16 MiB | 启动 flash 窗口大小 |
-| `psram-size` | 16 MiB | 8 MiB | MPI1 PSRAM 大小 |
-| `mpi1-psram` | on | — | 52x 专有；`off` 把 MPI1 换成只读 NOR |
-| `ezip-tool` | 无默认 | 无默认 | `ezip_linux` 路径，私有 EZIP 格式才需要 |
+| 属性 | sf32lb52x | sf32lb56x | sf32lb57x | sf32lb58x |
+|---|---|---|---|---|
+| `flash-base` | `0x10000000` | `0x14000000` | `0x14020000` | `0x18000000` |
+| `flash-size` | 32 MiB | 16 MiB | 7 MiB | 16 MiB |
+| `exec-base` | — | — | — | `0x60000000` |
+| `psram-size` | 16 MiB | 8 MiB | 8 MiB | 16 MiB |
+| `psram2-size` | — | — | 4 MiB | 16 MiB |
+| `mpi1-psram` | on | — | — | — |
+| `ezip-tool` | 无默认 | 无默认 | 无默认 | 无默认 |
+
+`flash-base` 是启动代码分区的基址（向量表、加载地址）。58x 例外：镜像在那里，
+但向量表和代码地址在 `exec-base`，裸镜像也装到 `exec-base`。
 
 52x 的 MPI1 和 MPI2 是独立的 CBUS 窗口，各有自己的 SBUS 视图（`+0x5000_0000`）。
 MPI1 PSRAM 的 CBUS 视图固定在 `0x1000_0000`、SBUS 视图在 `0x6000_0000`，不随
@@ -58,9 +97,22 @@ MPI1 之外的 `flash-base` 和它一起用会在启动时报错。flash 的 CBU
 `0x6400_0000`）。`flash-base` 落进
 `(0x1000_0000 - flash-size, 0x1000_0000 + psram-size)` 会在启动时报错。
 
+57x 的 flash 在 MPI3（默认 `0x1402_0000`），PSRAM 在 MPI1（CBUS
+`0x1000_0000`、SBUS `0x6000_0000`），第二块在 MPI2（CBUS `0x1200_0000`、
+SBUS `0x6200_0000`，默认 4 MiB，EPD 板用得上）。`flash-base` 的 CBUS 段或
+它的 SBUS 别名（`+0x5000_0000`）压进任一 PSRAM 视图，会在启动前被拒绝。
+
+58x 的代码 flash 在 MPI4（默认 `0x1800_0000`），两块 PSRAM 是 MPI1/MPI2
+（CBUS `0x1000_0000`/`0x1200_0000`，SBUS `0x6000_0000`/`0x6200_0000`）。
+`exec-base` 必须在 MPI1 PSRAM 内，否则报 `outside the MPI1 PSRAM`；flash 的
+CBUS 段或 SBUS 别名与任一 PSRAM 视图重叠，也会在启动前被拒绝。
+
 ## 显示
 
-52x 必须带 QSPI 面板，否则 LCDC 不知道分辨率，驱动也认不出屏：
+52x/57x 的 QSPI 屏必须带 `-device sifli-lcd-panel`，否则 LCDC 不知道分辨率，
+驱动也认不出屏；58x 的 QSPI 板同样如此，而 56x/58x 走 ramless DPI 时分辨率由
+machine 设定。57x 的 EPD 板和 58x 的 DSI 板都不挂面板设备：前者的 ID 是驱动
+常量、帧尺寸来自 `TCON_IF_CONF3/4`，后者的尺寸来自 `DPI_IF_CONF4`。
 
 ```bash
 -device sifli-lcd-panel                          # 默认 390×450
@@ -101,6 +153,8 @@ qom-set /machine/peripheral/touch touch-down true
 $QEMU -M help
 $QEMU -M sf32lb52x,help
 $QEMU -M sf32lb56x,help
+$QEMU -M sf32lb57x,help
+$QEMU -M sf32lb58x,help
 $QEMU -device ft6146,help
 $QEMU -device sifli-lcd-panel,help
 ```

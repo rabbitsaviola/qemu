@@ -646,7 +646,9 @@ HAL 的 TL 是**裁剪后**源区的左上角，不是原图 `(0,0)`。于是**�
 
 ## 7. EPIC（2D 图形引擎）
 
-窗口 `0x50007000`–`0x5000715c`，IRQ 62。
+52x/57x 在 `0x50007000`、56x/58x 在 `0x40007000`，IRQ 62。寄存器布局有三套
+（52x、56x、57x），58x 复用 56x 的 CFG 位域但用自己的一套偏移；选法见 §7.8，
+系列细节见 `sf32lb57x-design.md` 和 `sf32lb58x-design.md`。
 
 ### 7.1 没有操作码
 
@@ -689,7 +691,7 @@ HAL 的写法（`bf0_hal_epic.c:1897`、`:4025`）是：
 
 **`CFG.FILTER_EN` 是色键，不是缩放插值。** 它和该层的 `FILTER` 寄存器配合：
 源像素颜色等于 `FILTER[23:0]` 时整像素跳过、保留目标。这一位在 52x 是 bit15，
-56x 因为 FORMAT 少一位而在 bit14；两套 decode 各自读自己的位。
+56x/57x/58x 因为 CFG 的排版不同在 bit14；各套 decode 各自读自己的位。
 
 **`MASK_*` 是逐像素覆盖度。** `MASK_CFG` 有每层一个使能位（L0=bit2、
 L1=bit3、L2=bit4、VL=bit5）、`WIDTH`（字节步进）、`A4`(bit0) 和 `ACTIVE`
@@ -732,11 +734,12 @@ alpha 的规矩见 §6.5；没有帧可用时记一笔并跳过该层。
 
 ### 7.7 VL 的旋转与缩放（已做）
 
-VL 是 52x 上唯一带变换单元的图层：`VL_ROT`、`VL_ROT_M_CFG1/2/3`、
-`VL_SCALE_RATIO_H/V`、`VL_SCALE_INIT_CFG1/2`、`VL_EXTENTS`、`VL_MISC_CFG` 都是
-它专属的（L0 没有这套，L1/L2 在 52x 不存在）。HAL 在 CPU 上把正变换算完，把
-结果当寄存器留给硬件（`bf0_hal_epic.c:2506-2966` 算、`:3145-3250` 写）；硬件
-反过来按输出像素逐个反算源坐标。模型做的是同一件事。
+52x 只有 VL 带变换单元；56x/58x 的 L2 和 VL 都能变换；57x 的 L2 是矩阵层
+（没有 EXTENTS/ROT/SCALE 块），只有 VL 带变换。`VL_ROT`、`VL_ROT_M_CFG1/2/3`、
+`VL_SCALE_RATIO_H/V`、`VL_SCALE_INIT_CFG1/2`、`VL_EXTENTS`、`VL_MISC_CFG` 是
+变换层专属的，L0 和 57x 的 L2 没有这套。HAL 在 CPU 上把正变换算完，把结果当
+寄存器留给硬件（`bf0_hal_epic.c:2506-2966` 算、`:3145-3250` 写）；硬件反过来按
+输出像素逐个反算源坐标。模型做的是同一件事。
 
 **读题。** 这些寄存器一旦不表示"原样"，VL 图层就走变换那条路：
 
@@ -816,6 +819,32 @@ alpha=255 时与它等价。
 可比对样本：SDK 里真做旋转的例程（`single_mode` 的旋转+mask、LVGL 那条
 `lv_draw_epic_img.c` → `HAL_EPIC_Adv`）只把结果打到 LCD 上，既不打印校验和也不
 比期望像素，`docs/source/en/hal/epic.md` 也没有逐像素算法的描述。
+
+### 7.8 三套寄存器布局
+
+`hw/display/sifli-epic.c` 里的 variant 表把差异收成四样：decode、图层表、
+全局寄存器偏移、几何字段宽度。52x 和 56x 各有自己的 decode；57x 是第三套
+CFG 排版（FORMAT 4 位、ALPHA_BLEND 在 bit13、WIDTH 15 位@16、ACTIVE 在
+bit31），必须单独 decode；58x 复用 56x 的 decode，几何仍用 52x 的宽度。
+
+| | 52x | 56x | 57x | 58x |
+|---|---|---|---|---|
+| 图层 | L0/VL | L0/L1/L2/VL | L0/L1/L2/VL | L0/L1/L2/VL |
+| 可变换 | VL | L2/VL | VL | L2/VL |
+| MASK | 0x0c0 | 0x0c0 | 0x0e0 | 0x0c0 |
+| COENG | 0x0d0 | 0x0d0 | 0x0f0 | 没有 |
+| AHB | 0x0f8 | 0x0f8 | 0x15c | 0x0d8 |
+| VL 变换 | 0x108 | 0x108 | 0x16c | 0x0e8 |
+| L2 变换 | — | 0x11c | — | 0x0fc |
+
+57x 在 co-engine 和 AHB 之间插了 JPEG/解压/颜色矩阵三块，所以 MASK 之后的
+寄存器整体后移；它的 L2 是矩阵层，没有 EXTENTS，`SRC/FILL/FILTER/MISC` 比
+52x/56x 低 4 字节。58x 则相反：去掉了 co-engine，AHB 提前到 0xD8，MASK 还在
+52x 的位置。`DEG_FORCE` 只有 57x 在 `VL_ROT` 的 bit12，其余系列在
+`MISC_CFG` 的 bit29。
+
+qtest 按机器分组钉这些差异：`[57-3]` 验 57x 的 L2 偏移、MASK 0xe0、13 位
+坐标和 `VL_ROT` 里的 DEG_FORCE；`[58-4]` 验 58x 的 L2 变换寄存器 0xfc/0x108。
 
 ---
 
@@ -927,8 +956,12 @@ mtree 里两边都看得见；实际访问 `[0x6000_0000, 0x6040_0000)` 按别�
 
 ## 9. LCDC 与面板（显示）
 
-`hw/display/sifli-lcdc.c`（控制器，machine 建；52x `0x50008000` / IRQ 63，
-56x `0x40008000` / IRQ 63）+ `hw/display/sifli-lcd-panel.c`（面板，`-device`）。
+`hw/display/sifli-lcdc.c`（控制器，machine 建；52x/57x `0x50008000`、56x/58x
+`0x40008000`，IRQ 63）+ `hw/display/sifli-lcd-panel.c`（面板，`-device`）。
+控制器有 `variant` 属性：52x/56x/58x 用同一套偏移，57x 的配置寄存器整体前移
+（`LCD_CONF` 0x70、`SPI_IF_CONF` 0x8c、`DPI_CTRL` 0xc0，`TCON_IF_CONF3/4` 在
+0x110/0x114）。57x 的 `LAYER0_CONFIG` 也换了一套字段：`WIDTH` 是 15 位、
+`ACTIVE` 在 bit29（其余系列 13 位 / bit28）。这些位置全部从 variant 取。
 画面直接进 QEMU 的显示控制台，`-display sdl` 就是屏幕。
 
 ### 9.1 两条互不相干的路径
@@ -963,7 +996,7 @@ SRC + (y - y0) * stride + (x - x0) * bytes_per_pixel
 
 | 字段 | 含义 |
 |---|---|
-| `LAYER0_CONFIG.WIDTH`（bit13，13 位） | **字节**行距，不是像素数（`:1661`） |
+| `LAYER0_CONFIG.WIDTH`（bit13，13 位；57x 15 位） | **字节**行距，不是像素数（`:1661`） |
 | `LAYER0_SRC_ADDR_Pos` | **0**（`lcd_if.h:291`），所以寄存器里就是裸地址 |
 
 **源格式和输出格式是分开的**：`LAYER0_CONFIG.FORMAT` 是源（`drv_lcd` 按
@@ -1002,7 +1035,9 @@ IRQ.EOF → HAL_LCDC_IRQHandler → LCDC_TransCpltCallback → SendLayerDataCplt
 （`bf0_hal_lcdc.c:2026`）又把读到的值写回去清（`:5784`），读清会让轮询死循环。
 
 > 56x 的 ramless DPI 是例外：LCDC 没有 EOF 可等，放信号量的是 PTC1 中断，
-> 见 §9.6。
+> 见 §9.6。EPD 也是例外，但原因不同：它的驱动在上一帧的 EOF 回调里发下一帧，
+> 同步交付会让 HAL 在仍持锁时重入并断言；模型把 EPD 的 EOF 放到 1 ms 虚拟
+> 定时器上，`START` 写完后 IRQ 先是 0，下一拍才置位。见 §9.7。
 
 固件会等的两个 BUSY 位（`STATUS.LCD_BUSY`、`LCD_SINGLE.LCD_BUSY`）**恒读 0**，
 `WaitBusy()` 和 `WAIT_LCDC_SINGLE_BUSY()` 第一次判断就过，不必跑满超时。
@@ -1035,7 +1070,8 @@ co5300_dual / sh8601 / sh8601a / st7789h2 / st7789v / ft2308…），但它们�
 **分辨率只能由面板给**：`LCD_CONF` 只有格式/接口字段、没有分辨率；
 `CANVAS_TL/BR_POS` 写的是刷新脏矩形，不是屏的物理尺寸。忘了 `-device` 的话
 模型打 `LOG_GUEST_ERROR`（带 "pass -device sifli-lcd-panel"），固件自己也会打
-`unknow lcd!`，屏幕黑但不崩——两条都值得留痕。
+`unknow lcd!`，屏幕黑但不崩——两条都值得留痕。DSI video 是例外：它的面板不在
+QSPI 上，模型从 `DPI_IF_CONF4` 的 HAW/VAH 取尺寸（§9.8）。
 
 面板侧**不建模 QSPI 协议、不建模命令序列、不建模面板 GRAM**：初始化的那一长串
 `LCD_WriteReg` 收下丢掉，QEMU 控制台的 surface 就是 GRAM。
@@ -1076,12 +1112,13 @@ NV3041A、SH8603B、SPD2012、FT2308…）。两种情况下"面板返回自己�
 模组挑 ID，`AM196Q…`/`H0198S…` 一个都没定义，于是落到 `#else` 分支。模型不能
 偷懒——读回的 3 字节必须真的是 `0x331100`。
 
-### 9.6 56x：ramless DPI（PTC1 + EXTDMA）
+### 9.6 56x/58x：ramless DPI（PTC1 + EXTDMA）
 
 56x 的 RGB 屏（板子 `sf32lb56-lcd_n16r12n1` 的 HTM-H070A20，1024×600）没有
-GRAM。LCDC 扫的是 SRAM 里的行缓冲，PTC 程序按帧把行缓冲从 PSRAM 的显存里
-重新填满，填数由 EXTDMA 做。于是 **一次 draw 的完成信号来自 PTC1 中断，不是
-LCDC 的 EOF**：
+GRAM。58x 的 RGB 屏走同一条路（PTC1 `0x40020000` + EXTDMA `0x40017000`，
+IRQ 68），只是外设窗口不同。LCDC 扫的是 SRAM 里的行缓冲，PTC 程序按帧把行
+缓冲从 PSRAM 的显存里重新填满，填数由 EXTDMA 做。于是 **一次 draw 的完成信号
+来自 PTC1 中断，不是 LCDC 的 EOF**：
 
 ```
 EXTDMA 填完行 → PTC1.ISR.TCIF4 → HAL_LCDC_PTC_IRQHandler
@@ -1128,6 +1165,60 @@ PTC 程序本身不解释。它是 guest SRAM 里的一张 16 相 × 8 通道 ×
 
 **SBUS 别名见 §8.2**：machine 把 flash 的两个地址视图映射到同一块内存，
 LCDC 按寄存器里的地址直接读。
+
+### 9.7 57x：EPD 墨水屏（`LCDC_INTF_EPD_8BIT`）
+
+验收板是 `sf32lb57-dpi-hdk_n16r8_epd`，屏是 `epd_opm060da`。它走的不是 QSPI
+RGB 面板那条路，而是 `LCD_CONF` 的接口字段 bit5:2 = 8。这条路上没有 QSPI
+面板设备可挂：屏的 ID 是驱动里的常量，帧内容和几何都来自另一套寄存器。
+
+- **灰阶在 L8 图层里，不在 LUT 里。** 驱动送 `FORMAT=6`（L8），一个字节
+  打包两个 4-bit 灰阶：旧像素在高半、新像素在低半。HAL 拷到 `base + 0x400`
+  的那张表是 EPD 的波形数据，读回来是 `0xff000000` 一类，不是调色板。模型
+  因此直接用**低半字节 ×17** 画成 RGB565，屏幕上的灰阶就是面板最终会显示的
+  新像素。
+- **几何来自 TCON，不是 TL/BR。** `TCON_IF_CONF3.LDL`（bit16）以 4 像素为
+  单位，宽 = `LDL << 2`；`TCON_IF_CONF4.FDL`（bit0）是高。57x 这两个寄存器
+  在 0x110/0x114，和 52x/56x/58x 的 JDI 块不同。验收板读到 1032×758。
+- **57x 的图层字段是另一套。** `LAYER0_CONFIG.ACTIVE` 在 bit29（不是
+  bit28）、`WIDTH` 15 位。用 52x 的位去解，ACTIVE 恒 0，`blit` 整段跳过，
+  屏全黑——这一处是 EPD 和 QSPI 面板共用的坑。
+- **混合帧缓冲在 PSRAM2。** 驱动把 `mixed_framebuffer` 放在 MPI2 的
+  0x6200_0000（CBUS 0x1200_0000），57x machine 默认 4 MB。没映射的话驱动
+  写进去的灰阶读不回来，EPD 也是黑的。
+- **EOF 必须晚一拍。** EPD 驱动在上一帧的回调里直接发下一帧（32 帧波形
+  刷新）；同步中断会在 HAL 仍持 `__HAL_LCDC_LOCK` 时重入，真机固件断言在
+  `bf0_hal_lcdc.c:3352`。模型用 1 ms 虚拟定时器交付 EOF，固件串口因此能
+  看到 `ISR: Take` 一行行推进。
+
+验收看：`Found lcd epd_opm060da id:19386h`、
+`LCD Info: Width=1032, Height=758, BPP=0`、
+`Done. Start to flush total_frames = 32`、`draw_rect_async called`，以及
+screendump 的 1032×758 与红色区域的灰阶 2（RGB `(33,32,33)`）。命令见
+`usage.md`。
+
+### 9.8 58x：DSI video（`LCDC_INTF_DSI_VIDEO` = 7）
+
+验收板是 `sf32lb58-lcd_n16r32n1_dsi`，屏是 `jd9365da`（800×1280）。LCDC 的
+接口字段 bit5:2 = 7，表示 DPI 输出接 DSI 主机，不是 QSPI 面板：**命令行不要
+挂 `-device sifli-lcd-panel`**。帧由 `DPI_CTRL.DPI_EN` 启动（不是
+`COMMAND.START`），模型走同一条 `send_frame()` 并同时置 EOF 和 DPIL。
+
+- **尺寸从 `DPI_IF_CONF4` 取。** HAW 在 bit16、VAH 在 bit0，驱动初始化时
+  写入 800/1280。没有面板设备可问，也不该问。输出格式的 RGB565 告警对 DSI
+  不成立（源是 RGB888 24bpp），模型跳过。
+- **DSI 主机/PHY 只回答 bring-up 的等待点。** 主机 `0x4001e000`、PHY
+  `0x4001f000`（IRQ 83），模型不建模 D-PHY、数据包和面板 GRAM：
+  - PHY `BIAS_CAL`（0x58）的 bit9 `DONE` 恒置，`HAL_DSI_Init()` 才出得来；
+    写进去的其它位保留。
+  - 主机 `CMD_PKT_STAT`（0x30）恒读 idle（bit0|2|7|9）；`PHY_STAT`（0x6c）、
+    `INT_STAT1/2`（0x74/0x78）读 0。
+  这几个值来自 `bf0_hal_dsi.c` 的轮询，不是手册上的完整状态机。
+
+验收看：`Found lcd jd9365da id:8000h`、
+`LCD Info: Width=800, Height=1280, BPP=24`、`draw_rect_async called`，以及
+screendump 的 800×1280 与三个 blend 采样点（`(0,0,132)`、`(132,0,0)`、
+`(132,0,66)`）。命令见 `usage.md`。
 
 ---
 
@@ -1584,7 +1675,38 @@ msh />
 跑到 `main()` 并停在 RT-Thread 的 msh 提示符上。`notes/verify-sifli.sh` 第 9 项
 就是跑这个。
 
-### 12.8 规律
+### 12.8 57x/58x：启动路径上补的几块
+
+57x 的真实固件在控制台初始化之前就碰三块 52x/56x 不碰的外设，缺一块就起不来：
+
+- **BT_MAC 的 RC 标定**（`0x40090000`）。`HAL_RC_CAL_update_reference_cycle_on_48M_ex()`
+  写 `RCCAL_CTRL` 后死等 `RCCAL_RESULT.RCCAL_DONE`。模型把 `RCCAL_RESULT` 读成
+  `DONE | 10000`（RC 约 10 kHz 时每 48M counts 的 LP cycles）。
+- **EFUSEC**（`0x5000c000`）。`bsp_psram_init_info()` 读 PKGID（bank 0 的
+  bit 228）选 PSRAM 封装；读超时会让 `bsp_psramc_init()` 断言。模型提供
+  `CR/TCR/SR` 和数据寄存器，`SR.DONE` 恒置、数据全 0（封装类型 0，板上 8 位
+  PSRAM）。
+- **MPI 的 OPSRAM 延迟校准**。`HAL_MPI_OPSRAM_CAL_DELAY()` 从 0 扫
+  `MISCR.SCKDLY`，等 `CALRR.CSMP` 由 0 变 1；扫不到就断言。读钩子在
+  `SCKDLY >= 64` 时返回 CSMP=1，扫描有边界。
+- **PSRAM2 的窗口**（EPD 板）。`epd_opm060da` 的 `mixed_framebuffer` 落在
+  MPI2 的 0x6200_0000（CBUS 0x1200_0000），machine 默认 4 MB；不映射则灰阶
+  写丢，EPD 全黑。
+
+58x 的问题在内存窗口和外设：
+
+- **ITCM/RETM 必须是 RAM**（0x00010000/0x00020000，各 64K）。链接器把
+  RAM-resident veneer 放在 RETM，startup 从 flash 拷过去；不映射的话拷贝被
+  丢弃，调用 veneer 执行零字节，CPU 在 0x30000 附近停住。
+- **SRAM 要 2 MB**。SDK 链接脚本要 `__RAM_SIZE=0x001FAC00`，按 1.5 MB 建窗口
+  时堆顶超出映射，`rt_malloc` 的块头读回 0，`rt_serial_open()` 里触发
+  `HEAP_MAGIC` 断言。
+- **镜像从 PSRAM1 执行**。ELF 按 CBUS 视图 0x1000_0000 链接，machine 把同一块
+  PSRAM 也映在 SBUS 0x6000_0000，`init-svtor` 指后者。
+- **DSI PHY 的 BIAS_CAL.DONE**。DSI 屏的固件在 `HAL_DSI_Init()` 里死等 PHY
+  0x58 的 bit9；模型恒置它（§9.8）。
+
+### 12.9 规律
 
 到目前为止**每一个坑都是同一个形状**：没建模的寄存器读回 0，固件据此做了
 一个真实硬件上不会做的判断，然后走进死循环或错误分支。所以薄模型的重点
@@ -1653,7 +1775,7 @@ rotation`），以及**两个 EZIP 图层不能一前一后同框**。缩放**�
 **GPIO2 没有模型。** 只有 GPIO1 做了（§10.3），因为板子的触摸中断脚在它上面。
 GPIO2 的中断在 HCPU 上走另一套 `_EXT` 寄存器，读到的是 0——现在还不需要它。
 
-**56x ramless 的部分刷新没做。** `sifli_lcdc_render_layer()` 按整屏 blit，
+**56x/58x ramless 的部分刷新没做。** `sifli_lcdc_render_layer()` 按整屏 blit，
 只覆盖验收例程的 `draw_rect_async(0,0,W-1,H-1)`；脏矩形的紧凑 buffer 会被当成
 整屏铺开。原因和做法见 §9.6。
 
