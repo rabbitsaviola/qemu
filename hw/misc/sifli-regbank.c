@@ -23,13 +23,13 @@
  * will ever need.
  *
  * The limit has to cover every series linked into one binary at once, not one
- * series' worth: 52x registers 11 banks and 56x another 12, for 23 before any
- * third series arrives. Exceeding it is not a quiet failure -- the report
- * below runs from a constructor, before main() has initialised the error
- * subsystem, so it aborts the process rather than printing anything. Keep the
- * slack generous.
+ * series' worth: 52x registers 11 banks, 56x 12, 57x 12 and 58x 14, for 49
+ * before any fifth series arrives. Exceeding it is not a quiet failure -- the
+ * report below runs from a constructor, before main() has initialised the
+ * error subsystem, so it aborts the process rather than printing anything.
+ * Keep the slack generous.
  */
-#define SIFLI_REGBANK_MAX   32
+#define SIFLI_REGBANK_MAX   64
 
 static const SifliRegBankDef *sifli_banks[SIFLI_REGBANK_MAX];
 static unsigned sifli_nbanks;
