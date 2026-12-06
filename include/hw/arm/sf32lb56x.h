@@ -26,6 +26,8 @@
  * code flash on MPI3, so the default below is all a machine usually needs.
  */
 #define SF32LB56X_QSPI1_MEM_BASE    0x10000000ULL
+/* MPI1's address window, from QSPI1_MAX_SIZE in the SDK's mem_map.h. */
+#define SF32LB56X_QSPI1_WINDOW_SIZE 0x00400000ULL
 #define SF32LB56X_QSPI2_MEM_BASE    0x10800000ULL
 #define SF32LB56X_QSPI3_MEM_BASE    0x14000000ULL
 #define SF32LB56X_QSPI5_MEM_BASE    0x1C000000ULL

@@ -27,6 +27,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/error-report.h"
 #include "qapi/error.h"
 #include "qapi/visitor.h"
 #include "hw/boards.h"
@@ -46,6 +47,7 @@
 #include "hw/misc/armv7m_dwt.h"
 #include "hw/misc/sifli-gpio.h"
 #include "hw/misc/sifli-regbank.h"
+#include "hw/misc/sifli-sbus.h"
 #include "system/system.h"
 #include "system/address-spaces.h"
 #include "qom/object.h"
@@ -57,10 +59,12 @@ struct Sifli56xMachineState {
 
     ARMv7MState armv7m;
     MemoryRegion flash;
+    MemoryRegion flash_sbus;
     MemoryRegion sram;
     MemoryRegion lpsys_ram;
     MemoryRegion lpsys_sram;
     MemoryRegion psram;
+    MemoryRegion psram_cbus;
 
     Clock *sysclk;
 
@@ -112,6 +116,33 @@ static void sifli_get_flash_base(Object *obj, Visitor *v, const char *name,
     visit_type_uint32(v, name, &value, errp);
 }
 
+/*
+ * A flash image overlaps PSRAM when its CBUS range reaches into the PSRAM
+ * CBUS window, or when its SBUS alias reaches into the PSRAM SBUS view. The
+ * lower test keeps a flash whose tail crosses 0x1000_0000 from being
+ * accepted; the upper one covers a base whose own alias starts inside
+ * PSRAM. Both endpoints are exclusive. The lower bound is written as a sum
+ * so a flash-size above 0x1000_0000 cannot wrap a subtracted bound; a base
+ * whose SBUS alias would wrap the 32-bit address space is rejected too.
+ */
+static bool sifli_flash_base_overlaps_psram(Sifli56xMachineState *s,
+                                            uint32_t value)
+{
+    uint64_t upper = (uint64_t)SF32LB56X_QSPI1_MEM_BASE + s->psram_size;
+    uint64_t alias = (uint64_t)value + SIFLI_SBUS_OFFSET;
+
+    /*
+     * The machine adds the alias offset with 32-bit arithmetic, so a base
+     * that wraps it would map the alias where the tests below never look.
+     */
+    if (alias > UINT32_MAX) {
+        return true;
+    }
+
+    return (uint64_t)value + s->flash_size > SF32LB56X_QSPI1_MEM_BASE &&
+           value < upper;
+}
+
 static void sifli_set_flash_base(Object *obj, Visitor *v, const char *name,
                                  void *opaque, Error **errp)
 {
@@ -121,6 +152,8 @@ static void sifli_set_flash_base(Object *obj, Visitor *v, const char *name,
     if (!visit_type_uint32(v, name, &value, errp)) {
         return;
     }
+
+    /* Validated in sifli_sf32lb56x_init() once every size is final. */
     s->flash_base = value;
 }
 
@@ -191,6 +224,16 @@ static void sifli_sf32lb56x_init(MachineState *machine)
     unsigned i;
 
     /*
+     * -M properties may be applied in any order, and the default flash-base
+     * only conflicts once psram-size is final; decide on the finished map.
+     */
+    if (sifli_flash_base_overlaps_psram(s, s->flash_base)) {
+        error_report("flash-base 0x%08x overlaps the MPI1 PSRAM mapping",
+                     s->flash_base);
+        exit(1);
+    }
+
+    /*
      * Clocks. The rate has to agree with what the RCC model makes the
      * firmware believe: see SF32LB56X_HXT48_FRQ.
      */
@@ -243,6 +286,31 @@ static void sifli_sf32lb56x_init(MachineState *machine)
     memory_region_init_ram(&s->psram, NULL, "sifli.psram",
                            s->psram_size, &error_fatal);
     memory_region_add_subregion(sysmem, SF32LB56X_PSRAM_BASE, &s->psram);
+
+    /*
+     * PSRAM is on MPI1: the CBUS window 0x1000_0000 and the SBUS view
+     * 0x6000_0000 reach the same RAM. The MPI1 window is 4 MB, so only that
+     * much of the PSRAM has a CBUS view; the rest is SBUS-only.
+     */
+    memory_region_init_alias(&s->psram_cbus, NULL, "sifli.psram-cbus",
+                             &s->psram, 0,
+                             MIN(s->psram_size,
+                                 (uint32_t)SF32LB56X_QSPI1_WINDOW_SIZE));
+    memory_region_add_subregion(sysmem, SF32LB56X_QSPI1_MEM_BASE,
+                                &s->psram_cbus);
+
+    /*
+     * The SBUS alias of the same flash: the CPU and every bus master read
+     * the same bytes through either address. Flash is on MPI3 at
+     * 0x1400_0000, so the alias at 0x6400_0000 is clear of the PSRAM at
+     * 0x6000_0000. The setter rejects a flash-base whose SBUS alias would
+     * land on the PSRAM instead of silently letting one region win.
+     */
+    memory_region_init_alias(&s->flash_sbus, NULL, "sifli.flash-sbus",
+                             &s->flash, 0, s->flash_size);
+    memory_region_add_subregion_overlap(sysmem,
+                                        s->flash_base + SIFLI_SBUS_OFFSET,
+                                        &s->flash_sbus, 1);
 
     /* CPU, NVIC and SysTick */
     object_initialize_child(OBJECT(s), "armv7m", &s->armv7m, TYPE_ARMV7M);
@@ -616,7 +684,8 @@ static void sifli_sf32lb56x_class_init(ObjectClass *oc, const void *data)
                               sifli_get_flash_base, sifli_set_flash_base,
                               NULL, NULL);
     object_class_property_set_description(oc, "flash-base",
-        "Base address of the boot QSPI flash XIP window");
+        "Base address of the boot QSPI flash XIP window "
+        "(MPI1 holds PSRAM, not flash)");
 
     object_class_property_add(oc, "flash-size", "uint32",
                               sifli_get_flash_size, sifli_set_flash_size,
