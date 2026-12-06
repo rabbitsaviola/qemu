@@ -41,6 +41,7 @@
 #include "hw/misc/armv7m_dwt.h"
 #include "hw/misc/sifli-gpio.h"
 #include "hw/misc/sifli-regbank.h"
+#include "hw/misc/sifli-sbus.h"
 #include "system/system.h"
 #include "system/address-spaces.h"
 #include "qom/object.h"
@@ -52,8 +53,18 @@ struct Sifli52xMachineState {
 
     ARMv7MState armv7m;
     MemoryRegion flash;
+    MemoryRegion flash_sbus;
     MemoryRegion sram;
     MemoryRegion psram;
+    MemoryRegion psram_cbus;
+
+    /*
+     * MPI1's memory is NOR flash on some boards and PSRAM on others
+     * (BSP_MPI1_MODE). Both SDK acceptance boards use PSRAM: the code
+     * partition is copied there and executed at the MPI1 CBUS window, and
+     * the linker's PSRAM data is the same RAM seen through the SBUS window.
+     */
+    bool mpi1_psram;
 
     Clock *sysclk;
 
@@ -92,6 +103,7 @@ static void sifli_machine_instance_init(Object *obj)
     s->flash_base = SF32LB52X_QSPI1_MEM_BASE;
     s->flash_size = SF32LB52X_FLASH_SIZE;
     s->psram_size = SF32LB52X_PSRAM_SIZE;
+    s->mpi1_psram = true;
 }
 
 static void sifli_get_flash_base(Object *obj, Visitor *v, const char *name,
@@ -157,6 +169,20 @@ static void sifli_set_psram_size(Object *obj, Visitor *v, const char *name,
     s->psram_size = value;
 }
 
+static bool sifli_get_mpi1_psram(Object *obj, Error **errp)
+{
+    Sifli52xMachineState *s = SIFLI_SF32LB52X_MACHINE(obj);
+
+    return s->mpi1_psram;
+}
+
+static void sifli_set_mpi1_psram(Object *obj, bool value, Error **errp)
+{
+    Sifli52xMachineState *s = SIFLI_SF32LB52X_MACHINE(obj);
+
+    s->mpi1_psram = value;
+}
+
 static char *sifli_get_ezip_tool(Object *obj, Error **errp)
 {
     Sifli52xMachineState *s = SIFLI_SF32LB52X_MACHINE(obj);
@@ -191,7 +217,13 @@ static void sifli_sf32lb52x_init(MachineState *machine)
     /*
      * Memory.
      *
-     * ROM semantics: on real silicon the boot QSPI window is read-only XIP.
+     * MPI1's memory is PSRAM on the SDK acceptance boards (BSP_MPI1_MODE
+     * 2..6) and NOR flash on others. In PSRAM mode the boot image is copied
+     * there and executed at the CBUS window 0x1000_0000, while the linker's
+     * PSRAM data at 0x6000_0000 is the same RAM seen through the SBUS view.
+     * In NOR mode the CBUS window is read-only XIP and the PSRAM below is a
+     * separate part.
+     *
      * SRAM is sized to the part's real capacity (512K) rather than to the
      * 4M declared in the firmware's link.lds, so that running out of memory
      * shows up the same way it would on hardware.
@@ -200,27 +232,55 @@ static void sifli_sf32lb52x_init(MachineState *machine)
      * helpers call DEVICE(owner) to register RAM migration state, and a
      * MachineState is not a Device. hw/arm/mps2.c does the same.
      */
-    memory_region_init_rom(&s->flash, NULL, "sifli.flash",
-                           s->flash_size, &error_fatal);
-    memory_region_add_subregion(sysmem, s->flash_base, &s->flash);
+    if (s->mpi1_psram) {
+        /*
+         * PSRAM is plain RAM here. Bringing it up is the MPI's job -- read
+         * latency, write latency, the QSPI mode -- and the HAL asks for
+         * that through registers the RCC/MPI banks already answer; once the
+         * firmware believes it is up, what it does with the memory is
+         * ordinary loads and stores. The firmware's LCD framebuffer lands
+         * here too, at 0x60400000 on the a128r16 board.
+         */
+        memory_region_init_ram(&s->psram, NULL, "sifli.psram",
+                               s->psram_size, &error_fatal);
+        memory_region_add_subregion(sysmem, SF32LB52X_PSRAM_BASE, &s->psram);
+
+        /*
+         * The MPI1 CBUS window is another view of that same PSRAM, so code
+         * linked at 0x1000_0000 and data linked at 0x6000_0000 resolve to
+         * one memory, as on the board.
+         */
+        memory_region_init_alias(&s->psram_cbus, NULL, "sifli.psram-cbus",
+                                 &s->psram, 0, s->psram_size);
+        memory_region_add_subregion(sysmem, s->flash_base, &s->psram_cbus);
+    } else {
+        memory_region_init_rom(&s->flash, NULL, "sifli.flash",
+                               s->flash_size, &error_fatal);
+        memory_region_add_subregion(sysmem, s->flash_base, &s->flash);
+
+        memory_region_init_ram(&s->psram, NULL, "sifli.psram",
+                               s->psram_size, &error_fatal);
+        memory_region_add_subregion(sysmem, SF32LB52X_PSRAM_BASE, &s->psram);
+
+        /*
+         * The SBUS alias of the same flash. It covers the board's 4 MB code
+         * partition: psram_data starts at PSRAM+4 MB (the a128r16 ptab), so
+         * the alias shadows only that unused prefix of the PSRAM region.
+         * The MPI1 window itself is 32 MB; the code image is the only thing
+         * EZIP/LCDC read through the alias.
+         */
+        memory_region_init_alias(&s->flash_sbus, NULL, "sifli.flash-sbus",
+                                 &s->flash, 0,
+                                 MIN(s->flash_size,
+                                     SIFLI_SBUS_FLASH_ALIAS_SIZE));
+        memory_region_add_subregion_overlap(sysmem,
+                                            s->flash_base + SIFLI_SBUS_OFFSET,
+                                            &s->flash_sbus, 1);
+    }
 
     memory_region_init_ram(&s->sram, NULL, "sifli.sram",
                            SF32LB52X_SRAM_SIZE, &error_fatal);
     memory_region_add_subregion(sysmem, SF32LB52X_SRAM_BASE, &s->sram);
-
-    /*
-     * PSRAM is plain RAM here. Bringing it up is the MPI's job -- read
-     * latency, write latency, the QSPI mode -- and the HAL asks for that
-     * through registers the RCC/MPI banks already answer; once the firmware
-     * believes it is up, what it does with the memory is ordinary loads and
-     * stores.
-     *
-     * The firmware's LCD framebuffer lands here too -- at 0x60400000 on the
-     * a128r16 board, which is why the region starts at 0x60000000.
-     */
-    memory_region_init_ram(&s->psram, NULL, "sifli.psram",
-                           s->psram_size, &error_fatal);
-    memory_region_add_subregion(sysmem, SF32LB52X_PSRAM_BASE, &s->psram);
 
     /* CPU, NVIC and SysTick */
     object_initialize_child(OBJECT(s), "armv7m", &s->armv7m, TYPE_ARMV7M);
@@ -558,7 +618,9 @@ static void sifli_sf32lb52x_init(MachineState *machine)
      * board must call it (see the comment in hw/arm/armv7m.c).
      */
     armv7m_load_kernel(s->armv7m.cpu, machine->kernel_filename,
-                       s->flash_base, s->flash_size);
+                       s->flash_base,
+                       s->mpi1_psram ? MIN(s->flash_size, s->psram_size)
+                                     : s->flash_size);
 }
 
 static void sifli_sf32lb52x_class_init(ObjectClass *oc, const void *data)
@@ -586,13 +648,23 @@ static void sifli_sf32lb52x_class_init(ObjectClass *oc, const void *data)
                               sifli_get_flash_base, sifli_set_flash_base,
                               NULL, NULL);
     object_class_property_set_description(oc, "flash-base",
-        "Base address of the boot QSPI flash XIP window");
+        "Base address of the boot memory's MPI1 CBUS window");
 
     object_class_property_add(oc, "flash-size", "uint32",
                               sifli_get_flash_size, sifli_set_flash_size,
                               NULL, NULL);
     object_class_property_set_description(oc, "flash-size",
-        "Size of the boot QSPI flash XIP window in bytes");
+        "Size of the boot flash XIP window in bytes "
+        "(NOR mode; PSRAM mode only caps the loaded image)");
+
+    object_class_property_add_bool(oc, "mpi1-psram",
+                                   sifli_get_mpi1_psram,
+                                   sifli_set_mpi1_psram);
+    object_class_property_set_description(oc, "mpi1-psram",
+        "Model MPI1 as PSRAM: the boot image is copied to and executed from "
+        "the CBUS window at flash-base, and the same RAM is the SBUS view at "
+        "0x6000_0000. Off models a read-only NOR XIP window with separate "
+        "PSRAM. Default on, matching the SDK's 52x boards.");
 
     object_class_property_add(oc, "psram-size", "uint32",
                               sifli_get_psram_size, sifli_set_psram_size,

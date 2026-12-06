@@ -1,36 +1,30 @@
 /*
- * SiFli SBUS address translation
+ * SiFli SBUS address alias
  *
- * The HCPU addresses flash through the MPI CBUS window at 0x1000_0000. A
- * peripheral that reads flash on its own behalf -- DMA, EZIP, EPIC -- is
- * handed the address in the SBUS window instead, which is the same memory
- * 0x5000_0000 higher, so that the MPI can tell a peripheral access from a
- * CPU one:
+ * Each MPI memory appears at a CBUS window starting at 0x1000_0000. The same
+ * memory is reachable, by the CPU and by every bus master, through the SBUS
+ * window 0x5000_0000 above it:
  *
  *   drivers/cmsis/sf32lb52x/register.h:
  *     #define HCPU_MPI_SBUS_ADDR(addr) \
  *       (HCPU_IS_MPI_CBUS_ADDR(addr) ? HCPU_MPI_CBUS_ADDR_2_SBUS_ADDR(addr) \
  *                                    : ((uint32_t)(addr)))
  *
- * SRAM and peripherals are not translated: a peripheral sees those at the
- * same address the CPU does, and the macro passes them through unchanged.
+ * The model puts that alias in the machine's address space rather than
+ * translating in each device: a CPU read of either address returns the same
+ * bytes, and a device model that reads guest memory -- DMA, EZIP, EPIC,
+ * LCDC -- needs no translation at all.
  *
- * A device model has to undo that, because the address space it reads the
- * guest through is laid out the way the CPU sees it. Translating blind --
- * subtracting from every address -- would break SRAM, so the window is
- * checked first.
+ * On 52x MPI1 is PSRAM on the acceptance board (CBUS 0x1000_0000, SBUS
+ * 0x6000_0000); mpi1-psram=off turns it into a NOR ROM instead. The NOR SBUS
+ * alias stops at 4 MB, the board's code partition and also where psram_data
+ * starts (PSRAM + 0x400000), so it shadows only the unused prefix of the
+ * PSRAM region. The MPI1 window itself is 32 MB.
  *
- * The window is 4 MB, not the whole 32 MB XIP range. PSRAM lives at
- * 0x6000_0000, which is where the alias of the first flash address lands, and
- * the SDK's linker starts its PSRAM data at 0x6040_0000 (__PSRAM_BASE in the
- * generated link script). Up to there the two do not overlap, which is what
- * makes the alias usable; past it neither the address alone nor anything else
- * a model can see says which of the two memories was meant. Nothing in this
- * tree hands a peripheral a flash address above 4 MB.
- *
- * The offset is the per-series HPSYS_MPI_MEM_CBUS_2_SBUS_OFFSET. It has the
- * same value on 52x/56x/57x/58x; a series that changes it would need this
- * to become a property of the machine like the peripheral bases are.
+ * On 56x flash is on MPI3 (0x1400_0000, SBUS 0x6400_0000) and PSRAM is on
+ * MPI1: SBUS 0x6000_0000, with only the 4 MB QSPI1 CBUS window at
+ * 0x1000_0000. The SDK also defines SDMMC2_MEM_BASE as 0x6400_0000; that is
+ * the SDMMC master's own address space, not the HCPU's.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -40,21 +34,13 @@
 
 #include "qemu/osdep.h"
 
-/* The flash, as the CPU sees it and as a peripheral sees it. */
-#define SIFLI_CBUS_FLASH_BASE   0x10000000u
-#define SIFLI_SBUS_FLASH_BASE   0x60000000u
-#define SIFLI_SBUS_FLASH_SIZE   0x00400000u
+/* The distance from a CBUS MPI address to its SBUS alias. */
 #define SIFLI_SBUS_OFFSET       0x50000000u
 
-/* An address a peripheral was given, as an address the CPU could use. */
-static inline uint32_t sifli_sbus_to_cpu_addr(uint32_t addr)
-{
-    if (addr >= SIFLI_SBUS_FLASH_BASE &&
-        addr < SIFLI_SBUS_FLASH_BASE + SIFLI_SBUS_FLASH_SIZE) {
-        return addr - SIFLI_SBUS_OFFSET;
-    }
-
-    return addr;
-}
+/*
+ * How much of the 52x flash's SBUS side the alias covers: the board's code
+ * partition, which is also where psram_data starts.
+ */
+#define SIFLI_SBUS_FLASH_ALIAS_SIZE 0x00400000u
 
 #endif /* HW_MISC_SIFLI_SBUS_H */

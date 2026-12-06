@@ -53,7 +53,6 @@
 #include "qapi/error.h"
 #include "hw/display/sifli-epic.h"
 #include "hw/irq.h"
-#include "hw/misc/sifli-sbus.h"
 #include "hw/qdev-properties.h"
 #include "qemu/bswap.h"
 #include "qemu/log.h"
@@ -778,7 +777,8 @@ static void epic_draw_layer_transformed(SifliEpicState *s, const EpicLayer *l,
     uint32_t cfg = s->reg[l->cfg_off / 4];
     uint32_t br = s->reg[l->br_off / 4];
     uint32_t extents = s->reg[(l->cfg_off + EPIC_XF_EXTENTS_DELTA) / 4];
-    uint32_t src = sifli_sbus_to_cpu_addr(s->reg[l->src_off / 4]);
+    /* SRC may be an SBUS alias; the machine maps it onto the same memory. */
+    uint32_t src = s->reg[l->src_off / 4];
     EpicLayerCfg lc;
     unsigned max_col = (extents & EPIC_VL_EXTENTS_MAX_COL_Msk) >>
                        EPIC_VL_EXTENTS_MAX_COL_Pos;
@@ -862,7 +862,8 @@ static void epic_draw_layer(SifliEpicState *s, const EpicLayer *l,
     uint32_t cfg = s->reg[l->cfg_off / 4];
     uint32_t tl = s->reg[l->tl_off / 4];
     uint32_t br = s->reg[l->br_off / 4];
-    uint32_t src = sifli_sbus_to_cpu_addr(s->reg[l->src_off / 4]);
+    /* SRC may be an SBUS alias; the machine maps it onto the same memory. */
+    uint32_t src = s->reg[l->src_off / 4];
     uint32_t coeng = s->reg[SIFLI_EPIC_COENG_CFG / 4];
     EpicLayerCfg lc;
     unsigned lx0 = tl & EPIC_CANVAS_X_Msk;

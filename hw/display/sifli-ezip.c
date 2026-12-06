@@ -50,7 +50,6 @@
 #include "qemu/osdep.h"
 #include "hw/display/sifli-ezip.h"
 #include "hw/irq.h"
-#include "hw/misc/sifli-sbus.h"
 #include "hw/qdev-properties.h"
 #include "qemu/bswap.h"
 #include "qemu/log.h"
@@ -682,10 +681,15 @@ static void ezip_complete_run(SifliEzipState *s, bool out_epic,
 /* The job itself.                                                     */
 /* ------------------------------------------------------------------ */
 
+/*
+ * SRC_ADDR is an SBUS address. HAL_EZIP_Decode lifts MPI CBUS addresses by
+ * HPSYS_MPI_MEM_CBUS_2_SBUS_OFFSET, and the machine maps that alias onto the
+ * same flash, so the address is read as given.
+ */
 static void ezip_run(SifliEzipState *s)
 {
     uint32_t para = s->reg[SIFLI_EZIP_PARA / 4];
-    uint32_t src = sifli_sbus_to_cpu_addr(s->reg[SIFLI_EZIP_SRC_ADDR / 4]);
+    uint32_t src = s->reg[SIFLI_EZIP_SRC_ADDR / 4];
     uint32_t dst = s->reg[SIFLI_EZIP_DST_ADDR / 4];
     unsigned mode = (para & EZIP_PARA_MOD_SEL) >> 1;
     /* Output to EPIC feeds the 2D pipeline's input instead of memory. */
