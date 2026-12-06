@@ -12,6 +12,8 @@ A semihosting stub (`qemu-support`'s `qemu_cortex_m33`) is not verification.
 | `notes/build-and-verify.md` | Build, verification items, CI, environment pitfalls |
 | `notes/peripherals.md` | Peripheral model design, bring-up method, cross-series differences |
 | `notes/sf32lb56x-design.md` | 56x design and verification checklist; read before touching 56x, update when done |
+| `notes/sf32lb57x-design.md` | 57x design: third EPIC layout, moved LCDC block, EPD, RC/EFUSE/MPI calibration |
+| `notes/sf32lb58x-design.md` | 58x design: exec-base vs flash-base, two PSRAMs, ITCM/RETM, ramless, DSI |
 | `notes/usage.md` | Machine and device command-line usage |
 
 The regression entry points are the three scripts under `notes/`; do not start
@@ -25,14 +27,49 @@ a parallel set:
 
 - A model or behavior change must update the matching chapter of
   `notes/peripherals.md`; build or verification changes must update
-  `notes/build-and-verify.md`.
+  `notes/build-and-verify.md`. A new series or cross-layer feature also updates
+  its `notes/<topic>-design.md`.
 - Every change needs a check that fails when the change is wrong: extend one of
   the three scripts above. Code without a check is not done, and "all green"
   is not evidence.
 - The 52x regression must pass unchanged. A new series also needs qtest plus
   real firmware; only the real-firmware items are acceptance, qtest proves the
-  write path only.
+  write path only. `notes/qtest-sifli.sh` takes a series selector
+  (`52x|56x|57x|58x|all`) so each machine can be checked on its own.
 - 56x additionally needs both tick-clock paths (`BSP_PM_FREQ_SCALING` on/off).
+  57x and 58x need their QSPI-panel EPIC firmware in `verify-sifli.sh`; 57x also
+  needs the EPD board and 58x the DSI board there, because those two interfaces
+  use geometry registers no other series reads. 58x additionally needs the
+  `exec-base` / `flash-base` rejection checks, because it is the one series
+  that executes from PSRAM rather than from flash.
+
+## Design first, then delegate
+
+A new series, a new display or peripheral path, or any change that crosses more
+than one of {machine, device model, verification scripts} starts with a design
+document in `notes/<topic>-design.md`. Write it before the first code change and
+keep it current when a bring-up finding changes the plan. It records what the
+code cannot show later:
+
+- the HAL branch (`#if defined(SF32LB...)`) and the decision it forces;
+- address map, IRQs, memory map and boot path;
+- register/field differences and the variant table they select;
+- the acceptance board, its firmware build command, and the markers or pixels
+  the checks expect;
+- open questions, and the check that would falsify each decision.
+
+The document is the handoff. For a `design:` task, prefer two fresh contexts:
+one writes the document, a second implements from it. Hand each the document
+path and the acceptance criteria, not the whole conversation: the document is
+what survives a context reset. The main session keeps the design, integration
+and final acceptance, and must read the diff and run the checks rather than
+trust a subagent's summary.
+
+Classify a task before its first write as `direct:` (one existing file, small,
+no new interface) or `design:` (anything else). A `direct:` edit needs no
+document. Do not start implementation on a `design:` task until the user has
+accepted the document. The Review section below owns the review and mutation
+order.
 
 ## Build
 
