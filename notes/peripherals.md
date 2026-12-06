@@ -561,8 +561,8 @@ ezip -convert in/image.ezip -spt 1 -dpt 1 -binfile 1 \
 头（宽高大端 u16），要跳过再写进 `DST_ADDR`，顺便用它填 `DB_DATA1`。
 
 **这次调用是在 MMIO 写处理里同步阻塞的**——开发用模型可以接受，但它会让
-vCPU 停住几十毫秒。只有私有格式走这条路。工具路径没给或者找不到，就记一笔
-`LOG_GUEST_ERROR` 照常完成，不挂死。
+vCPU 停住几十毫秒。只有私有格式走这条路。工具路径没给
+或者找不到，就记一笔 `LOG_GUEST_ERROR` 照常完成，不挂死。
 
 ### 6.4 不做的事
 
@@ -681,6 +681,15 @@ HAL 的写法（`bf0_hal_epic.c:1897`、`:4025`）是：
 源像素颜色等于 `FILTER[23:0]` 时整像素跳过、保留目标。这一位在 52x 是 bit15，
 56x 因为 FORMAT 少一位而在 bit14；两套 decode 各自读自己的位。
 
+**`MASK_*` 是逐像素覆盖度。** `MASK_CFG` 有每层一个使能位（L0=bit2、
+L1=bit3、L2=bit4、VL=bit5）、`WIDTH`（字节步进）、`A4`(bit0) 和 `ACTIVE`
+(bit28)；源在 `MASK_SRC`，矩形在 `MASK_TL_POS`/`MASK_BR_POS`。默认按
+`alpha * mask / 255` 缩放图层 alpha，`OVERWRITE`(bit1) 则用遮罩值直接替换。
+矩形是**画布坐标**，不随图层的旋转/缩放走（`rotate_and_mask_demo()` 正是把
+遮罩贴在画布上）。A4 遮罩和 A4 源一样低半字节在前。矩形外的像素覆盖度按 0
+处理——图层被裁到遮罩矩形，HAL 也总是把矩形摆成遮罩缓冲的整幅范围
+（`bf0_hal_epic.c:3289`）。
+
 ### 7.4 `CANVAS_BG` 的两个 bypass 位
 
 `BG_BLENDING_BYPASS`(bit24，SDK 里就是这个叠了两个 BG 的拼写)、
@@ -691,10 +700,10 @@ HAL 的写法（`bf0_hal_epic.c:1897`、`:4025`）是：
 ### 7.5 仍不做的事（记一笔、照常置 STATUS=0，但画出来的是错的）
 
 镜像（`VL_MISC_CFG.H_MIRROR`/`V_MIRROR`：HAL 支持，但 SDK 自己的驱动没有一处
-置它）、YUV 输入、dither、`MASK_*`、L8 源格式（要调色板）、co-engine 图层的
+置它）、YUV 输入、dither、L8 源格式（要调色板）、co-engine 图层的
 **旋转**（HAL 自己就拒，见 §6.5），以及
 `AHB_CTRL.DESTINATION = LCD`（只做写内存）。VL 的旋转和缩放、co-engine 图层的
-**缩放**都**不在**这一类了，见 §7.7。
+**缩放**、图层遮罩（`MASK_*`，§7.3）都**不在**这一类了，见 §7.7 和 §7.3。
 
 **遇到这些也照常完成**是刻意的：作业用了它们，固件就在等它，卡死比画错更难
 查。L1/L2 在这颗芯片上不存在（HAL 为 `SF32LB52X` 定义 `EPIC_L2_L1_INVALID`，
@@ -1627,6 +1636,9 @@ GPIO2 的中断在 HCPU 上走另一套 `_EXT` 寄存器，读到的是 0——�
   `middleware/ezipa_dec/ezipa_dec.c:237`、`middleware/lvgl/lv_drivers/lv_gpu.c:115`、
   `middleware/lvgl/lv_drivers_v9/sifli/lv_draw_epic_img.c:212` 都设
   `EPIC_INPUT_EZIP`。
+- **图层遮罩还没有真机证据。** §7.3 的 `MASK_*` 只由 qtest [23] 钉住
+  （A8/A4、OVERWRITE、矩形起算点和每层使能位）；`rotate_and_mask_demo()`
+  把结果打到 LCD 上，不打印校验和，抓不到逐像素对照。
 - **显示通路没在真的 SDL 窗口里用眼睛看过。** 像素是 `-display none` +
   `screendump` 解 PPM 验的（`notes/build-and-verify.md` §2③），窗口本身没开过。
 - **macOS / Windows 的 SDL 路径只在 CI 里编过，没跑过。** 2026-10-06 的 CI

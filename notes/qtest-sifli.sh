@@ -763,6 +763,41 @@ check 0x00100010 "缩小 2×：输出行 2 在框外，留 CANVAS_BG"
 check 0x00100010 "缩小 2×：输出行 3 在框外，留 CANVAS_BG"
 
 echo
+echo "[8e] EPIC：变换图层也吃遮罩"
+# [8c] 的 2× 放大再来一遍，遮罩只留左列。VL 图层的遮罩使能位是 bit5，矩形
+# 用的是**画布**坐标，所以被遮掉的右像素保留 CANVAS_BG（0x0010）；把变换
+# 路径里的 mask 调用去掉，右像素会变回半像素混色 0x7c00。
+out=$(run \
+    'write 0x20002000 0x8 0x00f8e0071f00ffff' \
+    'write 0x20006000 2 0xff00' \
+    'writel 0x50007018 0x00000080' \
+    'writel 0x50007010 0' \
+    'writel 0x50007014 1' \
+    'writel 0x5000701c 0x40040000' \
+    'writel 0x50007020 0' \
+    'writel 0x50007024 1' \
+    'writel 0x50007028 0x00010001' \
+    'writel 0x50007030 0x20002000' \
+    'writel 0x50007034 0' \
+    'writel 0x5000703c 0x00008000' \
+    'writel 0x50007040 0x00008000' \
+    'writel 0x50007048 0' \
+    'writel 0x50007114 0' \
+    'writel 0x50007118 0' \
+    'writel 0x500070f8 0' \
+    'writel 0x500070fc 0x20003000' \
+    'writel 0x50007100 0' \
+    'writel 0x500070c4 0' \
+    'writel 0x500070c8 1' \
+    'writel 0x500070cc 0x20006000' \
+    'writel 0x500070c0 0x10008020' \
+    'writel 0x50007000 1' \
+    'readl 0x20003000')
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check 0x0010f800 "变换路径的右像素被遮罩清成背景"
+
+echo
 echo "[9] EZIP：私有格式（真的去跑 SDK 的 ezip_linux）"
 # 这一节验的是模型和外部工具之间那段：把位流交给工具、把工具吐出来的
 # 4 字节头解析成宽高、再把头后面那 7548 个像素放进 DST。
@@ -867,13 +902,27 @@ else
             'writel 0x50007000 0x00000001' \
             'readl 0x200052b8' \
             'readl 0x200052bc' \
+            'write 0x200052b8 8 0x0000000000000000' \
+            'write 0x20006000 2 0xffff' \
+            'writel 0x500070c4 0x000a001c' \
+            'writel 0x500070c8 0x000a001d' \
+            'writel 0x500070cc 0x20006000' \
+            'writel 0x500070c0 0x10008020' \
+            'writel 0x50007000 0x00000001' \
+            'readl 0x200052b8' \
+            'readl 0x200052bc' \
         | qtest_run "$QTEST_TOOL_TIMEOUT" "sf32lb52x,ezip-tool=$TOOL" \
               -display none -serial none -accel qtest)
-    # 两个读的返回。这一轮没有别的载荷读，所以直接取最后两行。
-    got0=$(echo "$out9b" | grep '^OK 0x' | tail -2 | sed -n '1p' | sed 's/^OK //')
-    got1=$(echo "$out9b" | grep '^OK 0x' | tail -2 | sed -n '2p' | sed 's/^OK //')
+    # 四个读的返回：前两个不带遮罩，后两个把遮罩矩形收到 col 28..29，
+    # col 30/31 落在矩形外，重画后应保持清过零。
+    got0=$(echo "$out9b" | grep '^OK 0x' | tail -4 | sed -n '1p' | sed 's/^OK //')
+    got1=$(echo "$out9b" | grep '^OK 0x' | tail -4 | sed -n '2p' | sed 's/^OK //')
+    gotm0=$(echo "$out9b" | grep '^OK 0x' | tail -4 | sed -n '3p' | sed 's/^OK //')
+    gotm1=$(echo "$out9b" | grep '^OK 0x' | tail -4 | sed -n '4p' | sed 's/^OK //')
     for pair in "0xb4e6ffc9:$got0:不透明像素按资产原值落位" \
-                "0x5aa20820:$got1:半透明像素按解码 alpha 混到黑底"; do
+                "0x5aa20820:$got1:半透明像素按解码 alpha 混到黑底" \
+                "0xb4e6ffc9:$gotm0:遮罩内的像素照常落位" \
+                "0x0:$gotm1:遮罩矩形外的像素不画"; do
         want=${pair%%:*}; rest=${pair#*:}; got=${rest%%:*}; what=${rest#*:}
         if [ -n "$got" ] && [ $((got)) -eq $((want)) ]; then
             printf '  [PASS] %-40s = %s\n' "$what" "$got"
@@ -954,14 +1003,25 @@ else
             'readw 0x20005574' \
             'readw 0x20005578' \
             'readw 0x2000557c' \
+            'write 0x20005570 8 0x0000000000000000' \
+            'write 0x20006000 1 0xff' \
+            'writel 0x500070c4 0x000a0038' \
+            'writel 0x500070c8 0x000a0038' \
+            'writel 0x500070cc 0x20006000' \
+            'writel 0x500070c0 0x10000020' \
+            'writel 0x50007000 0x00000001' \
+            'readw 0x20005570' \
+            'readw 0x20005574' \
         | qtest_run "$QTEST_TOOL_TIMEOUT" "sf32lb52x,ezip-tool=$TOOL" \
               -display none -serial none -accel qtest)
-    vals=$(echo "$out9d" | grep '^OK 0x' | tail -4)
+    vals=$(echo "$out9d" | grep '^OK 0x' | tail -6)
     i=0
     check 0xffc9 "源 28 落在 x=56"
     check 0xb4e6 "源 29 落在 x=58"
     check 0x0820 "源 30（alpha 248）落在 x=60"
     check 0x5aa2 "源 31（alpha 243）落在 x=62"
+    check 0xffc9 "缩放路径的遮罩内像素照常落位"
+    check 0x0 "缩放路径的遮罩外像素不画"
 fi
 
 echo
@@ -1565,6 +1625,93 @@ check 0xaefb00f8         "A4 低半字节在前"
 check 0xaafa00f8         "A2 低位在前"
 check 0xaefb00f800f8ffff "A4 行按字节步进并对齐"
 check 0xeffbeffb         "零步长 MONO：FILL + 常量 alpha"
+
+echo
+echo "[23] EPIC：图层覆盖遮罩"
+# 白色画布上 L0 两个红像素，MASK_CFG 的 A8/A4 源按 L0 覆盖度裁剪。A8 源
+# 0x00/0xff 让左边像素完全透明；A4 同一个字节按低半字节在前读。OVERWRITE
+# （bit1）用遮罩值替换图层 alpha：L0 的 ALPHA_SEL 置起且 ALPHA=0 时只有它能
+# 让右像素变红。最后几例反过来钉寄存器语义：只使能 VL 的掩码、以及 ACTIVE
+# 清掉，都不该动 L0——遮罩矩形也从 TL 起算，TL=(1,0) 时遮罩只覆盖右像素。
+# 倒数第二例故意让图层 alpha 和遮罩都是 0x80：MULT 得 0x40，OVERWRITE 得
+# 0x80，两者像素不同，才钉得住"默认是乘"。最后一例两行、步进 2，钉 y 项。
+out=$(run \
+    'writel 0x50007010 0' \
+    'writel 0x50007014 1' \
+    'writel 0x50007018 0x02000000' \
+    'writel 0x500070f8 0' \
+    'writel 0x500070fc 0x20008000' \
+    'writel 0x50007100 0' \
+    'writel 0x50007054 0' \
+    'writel 0x50007058 1' \
+    'write 0x20004000 4 0x00f800f8' \
+    'writel 0x50007060 0x20004000' \
+    'writel 0x50007050 0x40040000' \
+    'write 0x20006000 2 0x00ff' \
+    'writel 0x500070cc 0x20006000' \
+    'writel 0x500070c8 1' \
+    'write 0x20008000 4 0xffffffff' \
+    'writel 0x500070c4 0' \
+    'writel 0x500070c0 0x10008004' \
+    'writel 0x50007000 1' \
+    'read 0x20008000 4' \
+    'write 0x20008000 4 0xffffffff' \
+    'write 0x20006000 1 0xf0' \
+    'writel 0x500070c0 0x10004005' \
+    'writel 0x50007000 1' \
+    'read 0x20008000 4' \
+    'write 0x20008000 4 0xffffffff' \
+    'writel 0x50007050 0x40040010' \
+    'writel 0x500070c0 0x10004007' \
+    'writel 0x50007000 1' \
+    'read 0x20008000 4' \
+    'write 0x20008000 4 0xffffffff' \
+    'writel 0x50007050 0x40040000' \
+    'writel 0x500070c0 0x10008020' \
+    'writel 0x50007000 1' \
+    'read 0x20008000 4' \
+    'write 0x20008000 4 0xffffffff' \
+    'writel 0x500070c0 0x00008004' \
+    'writel 0x50007000 1' \
+    'read 0x20008000 4' \
+    'write 0x20008000 4 0xffffffff' \
+    'write 0x20006000 2 0x00ff' \
+    'writel 0x500070c4 1' \
+    'writel 0x500070c8 1' \
+    'writel 0x500070c0 0x10008004' \
+    'writel 0x50007000 1' \
+    'read 0x20008000 4' \
+    'write 0x20008000 4 0xffffffff' \
+    'write 0x20006000 2 0x0080' \
+    'writel 0x500070c4 0' \
+    'writel 0x500070c8 1' \
+    'writel 0x50007050 0x40041010' \
+    'writel 0x500070c0 0x10008004' \
+    'writel 0x50007000 1' \
+    'read 0x20008000 4' \
+    'write 0x20008000 8 0xffffffffffffffff' \
+    'write 0x20004000 8 0x00f800f800f800f8' \
+    'write 0x20006000 4 0x000000ff' \
+    'writel 0x50007010 0' \
+    'writel 0x50007014 0x00010001' \
+    'writel 0x50007054 0' \
+    'writel 0x50007058 0x00010001' \
+    'writel 0x50007050 0x40040000' \
+    'writel 0x500070c4 0' \
+    'writel 0x500070c8 0x00010001' \
+    'writel 0x500070c0 0x10008004' \
+    'writel 0x50007000 1' \
+    'read 0x20008000 8')
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check 0xffff00f8 "A8 遮罩：0x00 的像素透出背景"
+check 0xffff00f8 "A4 遮罩：低半字节在前"
+check 0xffff00f8 "OVERWRITE：遮罩替换图层 alpha"
+check 0x00f800f8 "只使能 VL 的遮罩：L0 不受影响"
+check 0x00f800f8 "ACTIVE 清掉：遮罩不生效"
+check 0xffffffff "遮罩矩形从 TL 起算：TL=(1,0) 只覆盖右像素"
+check 0xfffff7fd "默认相乘：alpha 0x80 × 遮罩 0x80"
+check 0xffffffffffff00f8 "遮罩按步进逐行取：只有 (1,1) 可见"
 
 echo
 if [ "$FAILED" -eq 0 ]; then

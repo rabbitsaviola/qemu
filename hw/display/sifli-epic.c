@@ -32,10 +32,12 @@
  *     refuses rotating one (bf0_hal_epic.c:6196-6204), so the two cases are
  *     scaled and not-scaled; a co-engine layer with an angle set is not
  *     something the HAL can produce and is drawn untransformed with a log.
+ *   - A layer mask (MASK_CFG) multiplies or replaces the layer alpha from an
+ *     A8/A4 coverage buffer; its rectangle is in canvas coordinates.
  *
  * What is still not here, and is logged rather than silently mis-drawn:
  * mirroring (the HAL supports it, the SDK's own drivers never ask for it),
- * YUV input, dithering, masking (MASK_*), the L8 source format (it needs
+ * YUV input, dithering, the L8 source format (it needs
  * the palette), rotation of a co-engine layer, and output straight to the
  * LCD (AHB_CTRL.DESTINATION). A
  * job that uses one of those still completes, so that firmware waiting on it
@@ -79,6 +81,7 @@ typedef struct EpicLayer {
     unsigned src_off;
     unsigned fill_off;
     unsigned filter_off;    /* SIFLI_EPIC_<name>_FILTER */
+    unsigned mask_en;       /* MASK_CFG bit that enables this layer's mask */
     unsigned misc_off;      /* SIFLI_EPIC_<name>_MISC_CFG */
     bool transformable;     /* has the EXTENTS/ROT/SCALE block at all */
 
@@ -121,32 +124,32 @@ typedef struct EpicLayer {
 static const EpicLayer epic_layers_52x[] = {
     { "L0", 1, SIFLI_EPIC_L0_CFG, SIFLI_EPIC_L0_TL_POS, SIFLI_EPIC_L0_BR_POS,
       SIFLI_EPIC_L0_SRC, SIFLI_EPIC_L0_FILL, SIFLI_EPIC_L0_FILTER,
-      SIFLI_EPIC_L0_MISC_CFG, false, 0, 0 },
+      EPIC_MASK_CFG_L0_EN, SIFLI_EPIC_L0_MISC_CFG, false, 0, 0 },
     { "VL", 0, SIFLI_EPIC_VL_CFG, SIFLI_EPIC_VL_TL_POS, SIFLI_EPIC_VL_BR_POS,
       SIFLI_EPIC_VL_SRC, SIFLI_EPIC_VL_FILL, SIFLI_EPIC_VL_FILTER,
-      SIFLI_EPIC_VL_MISC_CFG, true, SIFLI_EPIC_VL_ROT_M_CFG1,
-      SIFLI_EPIC_VL_SCALE_INIT_CFG1 },
+      EPIC_MASK_CFG_VL_EN, SIFLI_EPIC_VL_MISC_CFG, true,
+      SIFLI_EPIC_VL_ROT_M_CFG1, SIFLI_EPIC_VL_SCALE_INIT_CFG1 },
 };
 
 static const EpicLayer epic_layers_56x[] = {
     { "L0", 1, SIFLI_EPIC_L0_CFG, SIFLI_EPIC_L0_TL_POS, SIFLI_EPIC_L0_BR_POS,
       SIFLI_EPIC_L0_SRC, SIFLI_EPIC_L0_FILL, SIFLI_EPIC_L0_FILTER,
-      SIFLI_EPIC_L0_MISC_CFG, false, 0, 0 },
+      EPIC_MASK_CFG_L0_EN, SIFLI_EPIC_L0_MISC_CFG, false, 0, 0 },
     /*
      * L1 has no EXTENTS/ROT/SCALE block: it is a plain rectangle like L0, so
      * there is nothing to transform and no transform registers to name.
      */
     { "L1", 2, SIFLI_EPIC_L1_CFG, SIFLI_EPIC_L1_TL_POS, SIFLI_EPIC_L1_BR_POS,
       SIFLI_EPIC_L1_SRC, SIFLI_EPIC_L1_FILL, SIFLI_EPIC_L1_FILTER,
-      SIFLI_EPIC_L1_MISC_CFG, false, 0, 0 },
+      EPIC_MASK_CFG_L1_EN, SIFLI_EPIC_L1_MISC_CFG, false, 0, 0 },
     { "L2", 3, SIFLI_EPIC_L2_CFG, SIFLI_EPIC_L2_TL_POS, SIFLI_EPIC_L2_BR_POS,
       SIFLI_EPIC_L2_SRC, SIFLI_EPIC_L2_FILL, SIFLI_EPIC_L2_FILTER,
-      SIFLI_EPIC_L2_MISC_CFG, true, SIFLI_EPIC_L2_ROT_M_CFG1,
-      SIFLI_EPIC_L2_SCALE_INIT_CFG1 },
+      EPIC_MASK_CFG_L2_EN, SIFLI_EPIC_L2_MISC_CFG, true,
+      SIFLI_EPIC_L2_ROT_M_CFG1, SIFLI_EPIC_L2_SCALE_INIT_CFG1 },
     { "VL", 0, SIFLI_EPIC_VL_CFG, SIFLI_EPIC_VL_TL_POS, SIFLI_EPIC_VL_BR_POS,
       SIFLI_EPIC_VL_SRC, SIFLI_EPIC_VL_FILL, SIFLI_EPIC_VL_FILTER,
-      SIFLI_EPIC_VL_MISC_CFG, true, SIFLI_EPIC_VL_ROT_M_CFG1,
-      SIFLI_EPIC_VL_SCALE_INIT_CFG1 },
+      EPIC_MASK_CFG_VL_EN, SIFLI_EPIC_VL_MISC_CFG, true,
+      SIFLI_EPIC_VL_ROT_M_CFG1, SIFLI_EPIC_VL_SCALE_INIT_CFG1 },
 };
 
 typedef struct EpicPixel {
@@ -378,6 +381,50 @@ static bool epic_guest_write(uint32_t addr, const void *buf, size_t len)
                                MEMTXATTRS_UNSPECIFIED, buf, len) == MEMTX_OK;
 }
 
+/*
+ * The coverage mask, if MASK_CFG enables one for this layer.
+ *
+ * MASK_TL_POS/MASK_BR_POS are canvas coordinates, so a mask does not follow a
+ * rotated or scaled layer. With OVERWRITE the sample replaces the layer alpha
+ * outright; otherwise it scales it.
+ */
+static unsigned epic_mask_alpha(SifliEpicState *s, const EpicLayer *l,
+                                unsigned x, unsigned y, unsigned alpha)
+{
+    uint32_t cfg = s->reg[SIFLI_EPIC_MASK_CFG / 4];
+    uint32_t tl, br, width, src;
+    unsigned x0, y0, mx;
+    uint8_t mask;
+
+    if (!(cfg & EPIC_MASK_CFG_ACTIVE) || !(cfg & l->mask_en)) {
+        return alpha;
+    }
+
+    tl = s->reg[SIFLI_EPIC_MASK_TL_POS / 4];
+    br = s->reg[SIFLI_EPIC_MASK_BR_POS / 4];
+    x0 = tl & EPIC_CANVAS_X_Msk;
+    y0 = (tl & EPIC_CANVAS_Y_Msk) >> EPIC_CANVAS_Y_Pos;
+    if (x < x0 || y < y0 || x > (br & EPIC_CANVAS_X_Msk) ||
+        y > ((br & EPIC_CANVAS_Y_Msk) >> EPIC_CANVAS_Y_Pos)) {
+        return 0;
+    }
+
+    width = (cfg & EPIC_MASK_CFG_WIDTH_Msk) >> EPIC_MASK_CFG_WIDTH_Pos;
+    src = s->reg[SIFLI_EPIC_MASK_SRC / 4];
+    mx = x - x0;
+    if (!epic_guest_read(src + (uint64_t)(y - y0) * width +
+                         ((cfg & EPIC_MASK_CFG_A4) ? mx / 2 : mx),
+                         &mask, 1)) {
+        return 0;
+    }
+    if (cfg & EPIC_MASK_CFG_A4) {
+        mask = ((mask >> ((mx & 1) * 4)) & 15) * 17;
+    }
+
+    return (cfg & EPIC_MASK_CFG_OVERWRITE) ? mask :
+                                             (alpha * mask + 127) / 255;
+}
+
 /* ------------------------------------------------------------------ */
 /* The job.                                                            */
 /* ------------------------------------------------------------------ */
@@ -408,7 +455,7 @@ static void epic_finish(SifliEpicState *s)
  * The alpha handed in comes from epic_layer_alpha(): ALPHA_SEL takes the
  * register's constant, ALPHA_BLEND scales the source pixel's coverage by it,
  * and with neither bit the pixel's own alpha is used -- which is 255 for the
- * colour-only formats.
+ * colour-only formats. epic_mask_alpha() may have scaled or replaced it since.
  */
 static void epic_composite(uint8_t *dst, unsigned o_format, unsigned format,
                            EpicPixel px, unsigned a)
@@ -499,6 +546,7 @@ static void epic_draw_coeng_ezip(SifliEpicState *s, const EpicLayer *l,
             EpicPixel px = epic_decode_pixel(raw, EPIC_FMT_ARGB8888);
             unsigned a = epic_layer_alpha(s, l, &lc, &px);
 
+            a = epic_mask_alpha(s, l, x, y, a);
             epic_composite(dst, o_format, EPIC_FMT_ARGB8888, px, a);
         }
     }
@@ -817,6 +865,7 @@ static void epic_draw_coeng_ezip_scaled(SifliEpicState *s, const EpicLayer *l,
             }
             a = epic_layer_alpha(s, l, &lc, &px);
 
+            a = epic_mask_alpha(s, l, x, y, a);
             dst = canvas + ((y - cy0) * cw + (x - cx0)) * dst_bpp;
             epic_composite(dst, o_format, EPIC_FMT_ARGB8888, px, a);
         }
@@ -984,6 +1033,7 @@ static void epic_draw_layer_transformed(SifliEpicState *s, const EpicLayer *l,
             }
             a = epic_layer_alpha(s, l, &lc, &px);
 
+            a = epic_mask_alpha(s, l, x, y, a);
             dst = canvas + ((y - cy0) * cw + (x - cx0)) * dst_bpp;
             epic_composite(dst, o_format, lc.format, px, a);
         }
@@ -1118,6 +1168,7 @@ static void epic_draw_layer(SifliEpicState *s, const EpicLayer *l,
             }
             a = epic_layer_alpha(s, l, &lc, &px);
 
+            a = epic_mask_alpha(s, l, x, y, a);
             epic_composite(dst, o_format, lc.format, px, a);
         }
     }

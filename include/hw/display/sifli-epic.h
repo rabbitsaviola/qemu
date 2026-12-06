@@ -145,6 +145,21 @@ enum {
 #define EPIC_CANVAS_BG_BG_BLENDING_BYPASS BIT(24)
 #define EPIC_CANVAS_BG_ALL_BLENDING_BYPASS BIT(25)
 
+/*
+ * MASK_CFG: one enable bit per layer, an A8/A4 coverage source, and a byte
+ * stride. The mask coordinates are canvas coordinates, independent of any
+ * source transform.
+ */
+#define EPIC_MASK_CFG_A4            BIT(0)
+#define EPIC_MASK_CFG_OVERWRITE     BIT(1)
+#define EPIC_MASK_CFG_L0_EN         BIT(2)
+#define EPIC_MASK_CFG_L1_EN         BIT(3)
+#define EPIC_MASK_CFG_L2_EN         BIT(4)
+#define EPIC_MASK_CFG_VL_EN         BIT(5)
+#define EPIC_MASK_CFG_WIDTH_Pos     14
+#define EPIC_MASK_CFG_WIDTH_Msk     (0x1fffu << 14)
+#define EPIC_MASK_CFG_ACTIVE        BIT(28)
+
 /* Layer CFG, shared by VL and L0 (and by L1/L2 where they exist). */
 #define EPIC_L_CFG_FORMAT_Pos       0
 #define EPIC_L_CFG_FORMAT_Msk       (0xfu << 0)
