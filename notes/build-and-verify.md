@@ -10,7 +10,7 @@
 | 文件 | 用途 |
 |---|---|
 | `build-sifli.sh` | 本地构建（configure 过就跳过，日常只跑 ninja） |
-| `verify-sifli.sh` | 一条命令跑完二十一项检查，退出码可直接进 CI |
+| `verify-sifli.sh` | 一条命令跑完二十二项检查，退出码可直接进 CI |
 | `qtest-sifli.sh` | 单独验外设写路径，被 verify 的第 7 项调用 |
 | `qtest-touch.py` | `qtest-sifli.sh` 的第 [17] 项：触控链，要 qtest 和 QMP 交错 |
 | `peripherals.md` | 外设模型是怎么设计的、怎么加新的 |
@@ -756,8 +756,8 @@ EZIP 调色板、EPIC 图层变换、LCDC 帧路径和触控。构建两块 52x 
 qtest/verify 的模块检查见 `notes/peripherals.md` §12.10，双核端到端的结果和
 设计见 `notes/sf32lb58x-acpu-design.md`。56x/57x/58x 各自补的模型缺口（56x 的
 HPSYS IDR、AES bypass 拷贝、58x 的 EXTDMA memcpy/IRQ、压缩层和每层 EZIP）
-记在 `notes/peripherals.md` §7.6、§9.2、§9.6、§9.9。`[19]` 还没加入
-`verify-sifli.sh`；加的时候四个固件路径用 `SIFLI_WATCH52_FW` / `...56...` /
+记在 `notes/peripherals.md` §7.6、§9.2、§9.6、§9.9。四系列的自动入口是
+verify 的 `[19]`；四个固件路径用 `SIFLI_WATCH52_FW` / `...56...` /
 `...57...` / `...58...` 覆盖，58x 还要同一次构建的 `acpu/output/acpu.bin`。
 
 ```bash
@@ -817,8 +817,12 @@ SIFLI_REAL_FW=- bash notes/verify-sifli.sh       # 跳过固件那一项
 `SIFLI_EPIC57_FW=` / `SIFLI_EPIC58_FW=` 覆盖；第 17、18 项要 57x EPD 和 58x
 DSI 固件，用 `SIFLI_EPD57_FW=` / `SIFLI_DSI58_FW=` 覆盖；第 13 项要两份 56x
 tick 固件，用 `SIFLI_TICK56_FW_HCLK=` / `SIFLI_TICK56_FW_REFCLK=` 覆盖；第 14
-项（触控）要 rt_driver 固件，用 `SIFLI_RTDRV_FW=` 覆盖。固件或工具不在就整项
-`[SKIP]`，不会假装通过。
+项（触控）要 rt_driver 固件，用 `SIFLI_RTDRV_FW=` 覆盖。第 19 项要四份
+lvgl/watch 固件，用 `SIFLI_WATCH52_FW` / `...56...` / `...57...` /
+`...58...` 覆盖（52x 的两块 flash2 图片与主固件同目录；58x 还要同一次
+构建的 `acpu/output/acpu.bin`，可用 `SIFLI_WATCH58_ACPU_FW=` 单独覆盖）。
+固件或工具不在就整项 `[SKIP]`，不会假装通过；`[19]` 是唯一按系列分别
+SKIP 的项。
 
 `verify-sifli.sh` 到真实板子固件为止。模型本身另有两个脚本，都是同一个口径
 （全过退出码 0，缺资产 `[SKIP]` 不算失败）：
@@ -843,7 +847,7 @@ qtest 全套约 5 秒。QEMU 的 qtest 会话不认 `quit`：命令跑完后进�
 带 ezip-tool 的会话上要 25 秒才退）。`SIFLI_QTEST_TIMEOUT` /
 `SIFLI_QTEST_TOOL_TIMEOUT`（默认 1/30 秒）只是模型挂死时的兜底，不要改回 30/90 秒。
 
-二十一项检查，全部通过退出码 0，可直接进 CI：
+二十二项检查，全部通过退出码 0，可直接进 CI：
 
 | # | 检查 | 性质 |
 |---|---|---|
@@ -868,6 +872,7 @@ qtest 全套约 5 秒。QEMU 的 qtest 会话不认 `quit`：命令跑完后进�
 | **16** | **58x EPIC 固件：从 PSRAM1 取向量，认屏并画出帧** | **真正的验收** |
 | **17** | **57x EPD 固件：TCON 几何、L8 灰阶与延后一拍 EOF 画到屏上** | **真正的验收** |
 | **18** | **58x DSI 固件：DSI PHY 起来，DPI_IF_CONF4 几何与帧画到屏上** | **真正的验收** |
+| **19** | **lvgl/watch 四系列整机：串口到 `Trans-anim finish`，尺寸、非黑像素与采样点对** | **真正的验收** |
 
 **第 9 项才是关键。** 第 6–8 项都够不着 HAL：第 6、7 只读几个寄存器，
 **模型写错了照样能过**——`peripherals.md` §12.2 那个 DWT 映射错位的坑就骗过了
@@ -893,7 +898,7 @@ ramless DPI 帧路径：PTC1 不报帧完成中断的话，固件的 `draw_core(
 断言具体像素。不需要固件、不需要 SDL，所以进 CI。第 8b 项同理，钉的是 56x/58x
 的压缩帧：把 EXTDMA 打包出来的 RGB444 行直接写进内存，打开 `LAYER0_DECOMP`，
 截图确认解包器还原出七个已知颜色。打包器和解包器必须互为逆运算，任何一边
-改了布局，这一项就挂；手表固件里那条完整路径等 `[19]` 进来再端到端盖一遍。
+改了布局，这一项就挂；手表固件里那条完整路径由 `[19]` 端到端覆盖。
 
 **第 8c 项补的是"第二颗核真的存在且能跑"。** qtest 里的 `[19f]`/`[19g]`/`[19h]`
 只碰 RAM6-9、mailbox 寄存器和 EZIP 的两条输出线，证明不了 machine 建了 ACPU、
@@ -916,6 +921,13 @@ NVIC 的"有外部中断挂起"（`ICSR.ISRPENDING`），但具体**是哪条线
 `Touch down [120,200]`：**IRQ 号写错、`sysbus_connect_irq` 断掉、`qemu_set_irq`
 不驱动，这行都不会出现**，而固件其余部分照跑（LCD 刷新、`__main loop__` 都在），
 不看这一行是发现不了的。
+
+**第 19 项是四系列整机回归的自动入口。** 四份固件都是板级默认配置、未改
+源码；58x 用默认双核构建，并把同一次构建的 `acpu.bin` 装到 RAM6。检查串口
+marker、断言/异常、screendump 尺寸、非黑像素下限和若干实心区域的精确颜色；
+采样点在 `Trans-anim finish` 后 1 秒抓图，转场已经结束。52x/57x/58x 共用
+390×450 的采样点，56x 的 ramless 屏单独取。字体、EZIP 调色板、EPIC 图层或
+LCDC 帧路径任何一段错了，尺寸、像素数或采样点颜色都会对不上。
 
 不跑脚本时手工至少查这几条：
 

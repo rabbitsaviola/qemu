@@ -22,6 +22,11 @@
 #   SIFLI_DSI58_FW    58x DSI 例程固件；传 "-" 跳过那一项
 #   SIFLI_ARM_NM      arm-none-eabi-nm（要从固件里读 buffer2 的地址）
 #   SIFLI_RTDRV_FW    rt_driver 例程固件（触控中断链）；传 "-" 跳过那一项
+#   SIFLI_WATCH52_FW  52x lvgl/watch 固件（main.app.bin）；传 "-" 跳过该系列
+#   SIFLI_WATCH56_FW  56x lvgl/watch 固件（output/main.bin）；传 "-" 跳过该系列
+#   SIFLI_WATCH57_FW  57x lvgl/watch 固件（main.elf）；传 "-" 跳过该系列
+#   SIFLI_WATCH58_FW  58x lvgl/watch 默认双核固件（output/main.bin）；传 "-" 跳过该系列
+#   SIFLI_WATCH58_ACPU_FW  58x ACPU 镜像；默认取 WATCH58_FW 构建目录的 acpu/output/acpu.bin
 
 set -u
 
@@ -1864,9 +1869,10 @@ echo
 
 # ppm_expect <ppm> <w> <h> <x,y,r,g,b,label>...
 # 打印 pass，或第一处不符。行距按 pixman 的 4 字节对齐处理，同 [8]/[12]。
+# 环境变量 PPM_MIN_NONBLACK 给出非黑像素下限（只数 != (0,0,0) 的可见像素）。
 ppm_expect() {
     python3 - "$@" <<'PY'
-import sys
+import os, sys
 
 path = sys.argv[1]
 want_w, want_h = int(sys.argv[2]), int(sys.argv[3])
@@ -1914,6 +1920,13 @@ if (w, h) != (want_w, want_h):
 def px(x, y):
     o = i + y * pitch + x * 3
     return tuple(raw[o:o + 3])
+
+min_nb = os.environ.get('PPM_MIN_NONBLACK')
+if min_nb is not None:
+    n = sum(1 for yy in range(h) for xx in range(w) if px(xx, yy) != (0, 0, 0))
+    if n < int(min_nb):
+        print('非黑像素 %d，低于下限 %s' % (n, min_nb))
+        sys.exit()
 
 for spec in sys.argv[4:]:
     xs, ys, rs, gs, bs, what = spec.split(',', 5)
@@ -2086,6 +2099,193 @@ else
 fi
 echo
 
+# ---------------------------------------------------------------- 19. watch
+echo "[19] 真实板子固件（lvgl/watch 四系列整机回归）"
+# 四个构建都是板级默认配置、不改源码。SIFLI_WATCH*_FW 指主固件文件，传 "-"
+# 跳过该系列；52x 的两块 flash2 图片取同目录。58x 用默认双核构建，ACPU 镜像
+# 默认取构建目录的 acpu/output/acpu.bin，可用 SIFLI_WATCH58_ACPU_FW 覆盖。
+WATCH52_FW=${SIFLI_WATCH52_FW:-$HOME/code/sifli-sdk/example/multimedia/lvgl/watch/project/build_sf32lb52-lcd_n16r8_hcpu/output/main.app.bin}
+WATCH56_FW=${SIFLI_WATCH56_FW:-$HOME/code/sifli-sdk/example/multimedia/lvgl/watch/project/build_sf32lb56-lcd_n16r12n1_hcpu/output/main.bin}
+WATCH57_FW=${SIFLI_WATCH57_FW:-$HOME/code/sifli-sdk/example/multimedia/lvgl/watch/project/build_sf32lb57-dpi-hdk_n16r8_qspi_hcpu/main.elf}
+WATCH58_FW=${SIFLI_WATCH58_FW:-$HOME/code/sifli-sdk/example/multimedia/lvgl/watch/project/build_sf32lb58-lcd_n16r32n1_qspi_hcpu/output/main.bin}
+WATCH58_ACPU=${SIFLI_WATCH58_ACPU_FW:-}
+if [ -z "$WATCH58_ACPU" ] && [ "$WATCH58_FW" != "-" ]; then
+    WATCH58_ACPU=$(dirname "$(dirname "$WATCH58_FW")")/acpu/output/acpu.bin
+fi
+WATCH_EZIP=${SIFLI_EZIP_TOOL:-$HOME/code/sifli-sdk/tools/png2ezip/ezip_linux}
+# 旧环境可能只有 /mnt/e 的 SDK，[10] 的默认值仍指向那里。
+if [ ! -x "$WATCH_EZIP" ] && [ -x "$EZIP_TOOL" ]; then
+    WATCH_EZIP=$EZIP_TOOL
+fi
+
+# watch_run <系列> <宽> <高> <非黑下限> <QEMU 参数...> :: <x,y,r,g,b,标签...>
+# 串口等到 Trans-anim finish，确认没有断言，再 screendump 查尺寸、非黑像素
+# 数量和采样点。转场结束后的画面是静态的，采样点取在图标/文字的实心区域。
+watch_run() {
+    local tag=$1 w=$2 h=$3 min=$4
+    shift 4
+    local qargs=() samples=() ser sock log ppm qpid got bad
+    while [ "$#" -gt 0 ] && [ "$1" != "::" ]; do
+        qargs+=("$1")
+        shift
+    done
+    [ "$#" -gt 0 ] && shift
+    samples=("$@")
+
+    ser=$(mktemp)
+    sock=$(mktemp -u)
+    log=$(mktemp)
+    ppm=$(mktemp -u).ppm
+
+    timeout 180 "$BUILD/qemu-system-arm" "${qargs[@]}" \
+        -display none -serial "file:$ser" \
+        -monitor unix:$sock,server=on,wait=off > "$log" 2>&1 &
+    qpid=$!
+
+    for _ in $(seq 1 600); do
+        grep -q 'Trans-anim finish' "$ser" 2>/dev/null && break
+        kill -0 "$qpid" 2>/dev/null || break
+        sleep 0.2
+    done
+    # 让转场的最后一帧落地再截图；抓早了会差几个像素。
+    sleep 1
+
+    got=""
+    if kill -0 "$qpid" 2>/dev/null; then
+        # 慢机上 1 秒后仍可能抓到未刷完的帧；和 [12]/[17]/[18] 一样重试到对上。
+        for _ in $(seq 1 10); do
+            rm -f "$ppm"
+            printf 'screendump %s\n' "$ppm" | timeout 10 nc -U -q 1 "$sock" \
+                >/dev/null 2>&1
+            for _ in $(seq 1 30); do
+                [ -s "$ppm" ] && break
+                sleep 0.1
+            done
+            got=$(PPM_MIN_NONBLACK=$min ppm_expect "$ppm" "$w" "$h" \
+                  "${samples[@]}" 2>&1)
+            [ "$got" = pass ] && break
+            sleep 0.3
+        done
+    else
+        got="QEMU 提前退出"
+    fi
+
+    kill "$qpid" 2>/dev/null
+    wait "$qpid" 2>/dev/null
+    rm -f "$sock"
+
+    bad=""
+    grep -q 'Trans-anim finish' "$ser" 2>/dev/null ||
+        bad="$bad; 串口没看到 \"Trans-anim finish\""
+    if grep -qE 'Assertion failed|HAL_AssertFailed|fatal error|hard fault' \
+            "$ser" 2>/dev/null; then
+        bad="$bad; 串口出现断言/异常"
+    fi
+
+    if [ "$got" = pass ] && [ -z "$bad" ]; then
+        pass "$tag：到 Trans-anim finish，${w}x${h} 画面尺寸、非黑像素和采样点对"
+    else
+        fail "$tag：${got}${bad}"
+        sed 's/\x1b\[[0-9;]*m//g' "$ser" | tail -4 | sed 's/^/         /'
+        sed 's/\x1b\[[0-9;]*m//g' "$log" | tail -4 | sed 's/^/         /'
+    fi
+    rm -f "$ser" "$log" "$ppm"
+}
+
+if ! command -v nc >/dev/null 2>&1 || ! nc -h 2>&1 | grep -q -- '-U'; then
+    skip "没有支持 -U 的 nc，发不了 screendump 给 monitor"
+elif ! command -v python3 >/dev/null 2>&1; then
+    skip "没有 python3，解不了 PPM"
+elif [ ! -x "$WATCH_EZIP" ]; then
+    skip "找不到宿主解码器 $WATCH_EZIP"
+else
+    if [ "$WATCH52_FW" = "-" ]; then
+        skip "52x 按要求跳过"
+    elif [ ! -f "$WATCH52_FW" ] ||
+         [ ! -f "$(dirname "$WATCH52_FW")/main.hcpu_flash2_img.bin" ] ||
+         [ ! -f "$(dirname "$WATCH52_FW")/main.hcpu_flash2_font.bin" ]; then
+        skip "52x watch 固件不存在，先用 scons 构建：$WATCH52_FW"
+    else
+        d=$(dirname "$WATCH52_FW")
+        watch_run 52x 390 450 55000 \
+            -M "sf32lb52x,flash-base=0x12020000,flash-size=0x700000,psram-size=0x800000,ezip-tool=$WATCH_EZIP" \
+            -device sifli-lcd-panel \
+            -device loader,file="$d/main.hcpu_flash2_img.bin",addr=0x12320000 \
+            -device loader,file="$d/main.hcpu_flash2_font.bin",addr=0x12420000 \
+            -kernel "$WATCH52_FW" \
+            :: \
+            '0,0,0,0,0,黑色背景' \
+            '170,40,33,32,33,灰色图层' \
+            '290,40,82,85,82,灰色图层（右）' \
+            '150,100,255,85,66,红色图标' \
+            '310,120,16,16,16,深灰图标' \
+            '350,120,115,117,115,中灰图标' \
+            '186,198,255,255,255,白色大字' \
+            '222,234,255,255,255,白色大字（下）'
+    fi
+
+    if [ "$WATCH56_FW" = "-" ]; then
+        skip "56x 按要求跳过"
+    elif [ ! -f "$WATCH56_FW" ]; then
+        skip "56x watch 固件不存在：$WATCH56_FW"
+    else
+        watch_run 56x 1024 600 200000 \
+            -M "sf32lb56x,psram-size=0xc00000,ezip-tool=$WATCH_EZIP" \
+            -kernel "$WATCH56_FW" \
+            :: \
+            '0,0,0,0,0,黑色背景' \
+            '204,210,123,125,123,灰色图层' \
+            '498,198,255,255,255,白色图标' \
+            '342,102,74,162,214,浅蓝图标' \
+            '570,84,33,81,107,深蓝图标' \
+            '930,258,90,125,33,绿色图标' \
+            '600,168,123,81,8,棕色图标' \
+            '354,168,255,162,24,橙色图标' \
+            '696,246,16,65,123,深蓝图标（下）'
+    fi
+
+    if [ "$WATCH57_FW" = "-" ]; then
+        skip "57x 按要求跳过"
+    elif [ ! -f "$WATCH57_FW" ]; then
+        skip "57x watch 固件不存在：$WATCH57_FW"
+    else
+        watch_run 57x 390 450 55000 \
+            -M "sf32lb57x,ezip-tool=$WATCH_EZIP" \
+            -device sifli-lcd-panel \
+            -kernel "$WATCH57_FW" \
+            :: \
+            '0,0,0,0,0,黑色背景' \
+            '170,40,33,32,33,灰色图层' \
+            '290,40,82,85,82,灰色图层（右）' \
+            '150,100,255,85,66,红色图标' \
+            '310,120,16,16,16,深灰图标' \
+            '350,120,115,117,115,中灰图标' \
+            '186,198,255,255,255,白色大字' \
+            '222,234,255,255,255,白色大字（下）'
+    fi
+
+    if [ "$WATCH58_FW" = "-" ]; then
+        skip "58x 按要求跳过"
+    elif [ ! -f "$WATCH58_FW" ] || [ ! -f "$WATCH58_ACPU" ]; then
+        skip "58x watch 固件或 ACPU 镜像不存在：$WATCH58_FW / $WATCH58_ACPU"
+    else
+        watch_run 58x 390 450 55000 \
+            -M "sf32lb58x,ezip-tool=$WATCH_EZIP" \
+            -device sifli-lcd-panel \
+            -device loader,file="$WATCH58_ACPU",addr=0x20200000 \
+            -kernel "$WATCH58_FW" \
+            :: \
+            '0,0,0,0,0,黑色背景' \
+            '170,40,33,32,33,灰色图层' \
+            '290,40,82,85,82,灰色图层（右）' \
+            '150,100,255,85,66,红色图标' \
+            '310,120,16,16,16,深灰图标' \
+            '350,120,115,117,115,中灰图标' \
+            '186,198,255,255,255,白色大字' \
+            '222,234,255,255,255,白色大字（下）'
+    fi
+fi
+echo
 # ------------------------------------------------------------------- 结果
 if [ "$FAILED" -eq 0 ]; then
     echo "全部通过。"

@@ -147,7 +147,8 @@ B=~/code/sifli-sdk/example/multimedia/lvgl/watch/project/build_sf32lb58-lcd_n16r
 - 串口出现 `Trans-anim finish`，且没有 `Assertion failed` / `acpu assert` /
   `fatal error`；
 - screendump 390×450（527415 字节），非黑像素数量级与 52x 参考一致，
-  采样点容差按压缩帧的 RGB444 量化放宽（参考 `[19]` 的 52x 采样点）；
+  采样点颜色与同一系列的参考图一致（`[19]` 对 52x/57x/58x 用同一组
+  390×450 采样点；58x 的截图与单核构建逐像素一致）；
 - 故意把 `ITR` 置位或 IRQ 分叉关掉时检查必须挂（mutation）。
 
 ## 未决问题与证伪

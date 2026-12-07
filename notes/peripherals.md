@@ -1773,7 +1773,8 @@ msh />
 `[19h]` 查 EZIP 的两条中断线；verify `[8c]` 用 TCG 让 HCPU 释放 ACPU，
 ACPU 起跑后由 EPIC 的 IRQ 62、EZIP 的 IRQ 89 和 mailbox 的 C3→IRQ 78 各写
 一个魔数，再用 C4 回执到 HCPU 的 IRQ 78。双核 watch 的端到端已经跑通
-（`Trans-anim finish`，截图与单核 58x 逐像素一致）。设计细节和未决问题见
+（`Trans-anim finish`，截图与单核 58x 逐像素一致）；四系列整机由 verify
+`[19]` 覆盖，58x 用的是默认双核构建。设计细节和未决问题见
 `notes/sf32lb58x-acpu-design.md`。
 
 ---

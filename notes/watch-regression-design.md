@@ -133,7 +133,8 @@ RGB444 量化范围内。
 检查 qtest `[19f]`/`[19g]`/`[19h]` 与 verify `[8c]` 通过；默认双核 watch
 到 `Trans-anim finish`，截图与单核 58x 逐像素一致。这里补掉的最后一个缺口
 是 EZIP 的完成中断只接到 HCPU：带 co-engine 的 render list 在 EPIC 回调里
-提前返回后，ACPU 等不到那个中断。设计见 `notes/sf32lb58x-acpu-design.md`。
+提前返回后，ACPU 等不到那个中断。四系列现在都由 `verify-sifli.sh` 的
+`[19]` 自动跑，设计见 `notes/sf32lb58x-acpu-design.md`。
 
 ## 设计取舍与结果
 
@@ -156,11 +157,12 @@ watch 已到 `Trans-anim finish`。EZIP 的分叉是 bring-up 最后发现的缺
 它的完成回调负责释放 ACPU 的渲染信号量，线只到 HCPU 时会在
 `wait_hw_done()` 里挂死。
 
-**D4（验证项）**：四系列都能过之后再在 `verify-sifli.sh` 加 `[19]`，用
-`SIFLI_WATCH52_FW` / `...56...` / `...57...` / `...58...` 覆盖固件路径，缺
-固件 `[SKIP]`。断言：串口 marker、无 assert/panic、screendump 尺寸与非黑
-像素下限、若干采样点颜色（从 52x 参考图取），并且故意改坏一处模型时检查
-必须挂。58x 的 `[19]` 使用默认双核固件，同时需要 `acpu/output/acpu.bin`。
+**D4（验证项）**：`verify-sifli.sh` 的 `[19]` 是四系列的自动入口。四个固件
+路径用 `SIFLI_WATCH52_FW` / `...56...` / `...57...` / `...58...` 覆盖，缺
+哪份就只 SKIP 哪个系列。断言：串口 `Trans-anim finish`、无 assert/panic、
+screendump 尺寸与非黑像素下限、若干实心区域的精确颜色；抓图在 marker 后
+1 秒，转场已经结束。52x/57x/58x 的 390×450 采样点相同，56x 的 ramless 屏
+单独取。58x 使用默认双核固件，同时需要 `acpu/output/acpu.bin`。
 
 **D5（自动化补齐）**：bring-up 发现的每条模型缺口都在 qtest 或 verify 里有
 独立检查，不依赖手表截图的肉眼判断：56x IDR 的 SID 在 qtest `[19d]`；56x
@@ -171,18 +173,20 @@ qtest `[19b]`（56x）与 `[19e]`（58x 的映射和 IRQ 接线）；58x 每层
 `CFG.EZIP_EN` 在 qtest `[18b]`（无帧时该层必须跳过，不能回退去读 SRC）；
 ACPU 的 RAM6–9 与 mailbox 方向/掩码在 qtest `[19f]`/`[19g]`，EZIP 的
 两条中断线在 `[19h]`；第二颗核起跑、EPIC IRQ 62、EZIP IRQ 89 和 mailbox
-IRQ 78 进它的 NVIC 在 verify `[8c]`。这些检查都做过变异验证。`[19]` 仍未
-加入 `verify-sifli.sh`。
+IRQ 78 进它的 NVIC 在 verify `[8c]`。这些检查都做过变异验证。`[19]` 已
+加入 `verify-sifli.sh`，2026-12-07 用四份板级默认固件连跑两次都通过；
+它本身也做过变异：去掉 EZIP 的 ACPU 输出时 58x 不再出现 marker，把 LCDC
+解压的 R/B 对调时 58x 的红色采样点变成蓝色。56x 的采样点不经过
+`LAYER0_DECOMP`（该系列 watch 走 ramless RGB565），解压通道由 `[8b]` 的
+合成帧覆盖。
 
 ## 新会话怎么开始
 
 1. 读这份文档、`AGENTS.md`、`notes/build-and-verify.md` §⑦、
    `notes/peripherals.md` §9（LCDC/EPIC）和 §12（跨系列差异）。
-2. 重建四份固件，用本文的命令复现 52x/56x/57x 与 58x 单核通过。
-3. 用默认双核固件跑 58x，确认 ACPU 起来并到 `Trans-anim finish`。
-4. 把 `[19]` 加进 `verify-sifli.sh`，更新 `notes/build-and-verify.md` 的
-   项数和命令表，跑完整套 verify；最后做一次 mutation（比如去掉 mailbox
-   ITR 的 ISR 置位）确认检查会挂。
+2. 重建四份固件，用本文的命令复现 52x/56x/57x 和 58x 默认双核通过。
+3. 跑 `verify-sifli.sh` 的 `[19]`；改模型时做一次 mutation（比如去掉
+   mailbox ITR 的 ISR 置位或 EZIP 的 ACPU 输出）确认检查会挂。
 
 ## 不要做的事
 
