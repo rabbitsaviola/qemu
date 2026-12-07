@@ -107,6 +107,7 @@
 #define SF32LB57X_AUDCODEC_BASE     0x50088000ULL
 #define SF32LB57X_BT_MAC_BASE       0x40090000ULL
 #define SF32LB57X_EFUSEC_BASE       0x5000c000ULL
+#define SF32LB57X_AES_BASE          0x5000d000ULL
 
 /* The USARTs are split across the two buses: 1-3 sit in HPSYS, 4-5 in LPSYS. */
 #define SF32LB57X_IRQ_USART4        12
@@ -231,6 +232,7 @@ extern const unsigned sf32lb57x_num_i2cs;
 #define SF32LB57X_IRQ_I2C1          61
 #define SF32LB57X_IRQ_EPIC          62
 #define SF32LB57X_IRQ_LCDC1         63
+#define SF32LB57X_IRQ_AES           67
 #define SF32LB57X_IRQ_GPTIM1        70
 #define SF32LB57X_IRQ_GPTIM2        71
 #define SF32LB57X_IRQ_USART2        74

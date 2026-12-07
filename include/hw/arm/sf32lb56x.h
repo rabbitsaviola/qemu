@@ -159,6 +159,7 @@
 #define SF32LB56X_I2C4_BASE         0x4002f000ULL
 #define SF32LB56X_LCDC1_BASE        0x40008000ULL
 #define SF32LB56X_EXTDMA_BASE       0x40017000ULL
+#define SF32LB56X_AES_BASE          0x4000d000ULL
 #define SF32LB56X_PTC1_BASE         0x40020000ULL
 #define SF32LB56X_SPI1_BASE         0x40015000ULL
 #define SF32LB56X_SPI2_BASE         0x40016000ULL
@@ -367,6 +368,7 @@ extern const unsigned sf32lb56x_num_i2cs;
 #define SF32LB56X_IRQ_LCDC1         63
 #define SF32LB56X_IRQ_PTC1          68
 #define SF32LB56X_IRQ_EXTDMA        77
+#define SF32LB56X_IRQ_AES           67
 #define SF32LB56X_IRQ_GPTIM1        70
 #define SF32LB56X_IRQ_BTIM1         72
 #define SF32LB56X_IRQ_USART2        74

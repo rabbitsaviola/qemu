@@ -322,6 +322,8 @@ include/hw/display/sifli-ezip.h
 include/hw/misc/sifli-sbus.h
 hw/misc/sifli-regbank.c
 include/hw/misc/sifli-regbank.h
+hw/misc/sifli-aes.c
+include/hw/misc/sifli-aes.h
 hw/display/sifli-lcdc.c
 include/hw/display/sifli-lcdc.h
 hw/display/sifli-lcd-panel.c

@@ -198,6 +198,9 @@ config SIFLI_REGBANK
 config SIFLI_GPIO
     bool
 
+config SIFLI_AES
+    bool
+
 config SIFIVE_TEST
     bool
 

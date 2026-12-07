@@ -42,6 +42,7 @@
 #include "hw/display/sifli-ezip.h"
 #include "hw/display/sifli-lcdc.h"
 #include "hw/display/sifli-ramless.h"
+#include "hw/misc/sifli-aes.h"
 #include "hw/dma/sifli-dma.h"
 #include "hw/i2c/sifli-i2c.h"
 #include "hw/misc/armv7m_dwt.h"
@@ -604,6 +605,24 @@ static void sifli_sf32lb56x_init(MachineState *machine)
         sysbus_mmio_map(SYS_BUS_DEVICE(ezip), 0, SF32LB56X_EZIP1_BASE);
         sysbus_connect_irq(SYS_BUS_DEVICE(ezip), 0,
                            qdev_get_gpio_in(armv7m, SF32LB56X_IRQ_EZIP));
+    }
+
+    /*
+     * The 1024-wide DPI_AUX mode owns EXTDMA on this series: drv_lcd_fb.c
+     * clears use_extdma when LCD_HOR_RES_MAX (1024) exceeds
+     * LCDC_DPI_MAX_WIDTH (512), so a continuous framebuffer flush is copied
+     * with the AES block's bypass mode instead. The flush completion the
+     * LVGL driver waits for therefore arrives through AES_IRQn, not through
+     * a DMA channel.
+     */
+    {
+        DeviceState *aes = qdev_new(TYPE_SIFLI_AES);
+
+        object_property_add_child(OBJECT(machine), "aes", OBJECT(aes));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(aes), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(aes), 0, SF32LB56X_AES_BASE);
+        sysbus_connect_irq(SYS_BUS_DEVICE(aes), 0,
+                           qdev_get_gpio_in(armv7m, SF32LB56X_IRQ_AES));
     }
 
     /*

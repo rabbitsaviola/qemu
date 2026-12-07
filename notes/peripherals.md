@@ -1238,6 +1238,20 @@ screendump 的 800×1280 与三个 blend 采样点（`(0,0,132)`、`(132,0,0)`�
 
 ---
 
+### 9.9 AES bypass 当 memcpy 用（56x/57x 的 flush 完成）
+
+`drv_lcd_fb.c` 在没有可用 EXTDMA 拷贝分支的 build 上，把整帧连续 flush 交给
+`drv_aes_copy_async()`：AES 加速器的 bypass 模式就是每 16 字节一块的
+memcpy，完成时给 `AES_IRQn`（67）。`partial_done_cb` 等的 `lcd_sema` 由这条
+回调链释放，所以 machine 没有 AES 设备时 UI 会停在第一次 flush（57x 和 56x
+都是这个现象，不是 LCDC EOF 的问题）。
+
+模型（`hw/misc/sifli-aes.c`）只做 bypass：`COMMAND.START` 时按
+`DMA_DATA`（16 字节块数）从 `DMA_IN` 读到 `DMA_OUT`，置 DONE 并拉 IRQ；
+`IRQ` 状态位写 1 清，`SETTING` 的掩码决定中断是否出线，`STATUS.BUSY` 恒读 0
+（拷贝在写 COMMAND 里同步完成）。加密/解密不建模：本仓库跑到的固件只用它当
+memcpy。56x/58x 的 AES 在 `0x4000d000`，52x/57x 在 `0x5000d000`，都是 IRQ 67。
+
 ## 10. I2C、GPIO 与触控
 
 CO5300 面板的触控是这条链：**I2C1 → FT6146 → PA31 → GPIO1 → NVIC**。三个模型

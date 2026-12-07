@@ -47,6 +47,7 @@
 #include "hw/i2c/sifli-i2c.h"
 #include "hw/misc/armv7m_dwt.h"
 #include "hw/misc/sifli-gpio.h"
+#include "hw/misc/sifli-aes.h"
 #include "hw/misc/sifli-regbank.h"
 #include "hw/misc/sifli-sbus.h"
 #include "system/system.h"
@@ -642,6 +643,22 @@ static void sifli_sf32lb57x_init(MachineState *machine)
         sysbus_mmio_map(SYS_BUS_DEVICE(ezip), 0, SF32LB57X_EZIP1_BASE);
         sysbus_connect_irq(SYS_BUS_DEVICE(ezip), 0,
                            qdev_get_gpio_in(armv7m, SF32LB57X_IRQ_EZIP));
+    }
+
+    /*
+     * This series has no EXTDMA, so drv_lcd_fb.c copies each framebuffer
+     * flush with the AES block's bypass mode instead. The flush completion
+     * the LVGL driver waits for therefore arrives through AES_IRQn, not
+     * through a DMA channel.
+     */
+    {
+        DeviceState *aes = qdev_new(TYPE_SIFLI_AES);
+
+        object_property_add_child(OBJECT(machine), "aes", OBJECT(aes));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(aes), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(aes), 0, SF32LB57X_AES_BASE);
+        sysbus_connect_irq(SYS_BUS_DEVICE(aes), 0,
+                           qdev_get_gpio_in(armv7m, SF32LB57X_IRQ_AES));
     }
 
     /*

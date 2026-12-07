@@ -1822,6 +1822,52 @@ check 0xdeadbeef "未实现的压缩源格式不动目的内存"
 check 0x9 "未实现的压缩源格式报 GIF|TEIF"
 
 echo
+echo "[19c] 56x AES：bypass memcpy、DONE 中断与掩码"
+# DMA_DATA 是 16 字节块的个数；COMMAND.START 里同步拷完并置 DONE。SETTING
+# 默认是 0，所以第一次拷贝只置状态、不出中断线；写 DONE 掩码后同一份状态
+# 才拉线。最后写 0x2 只碰没置位的 BUS_ERR：W1C 下什么都不清，整体清零的
+# 实现会让 DONE 一起消失。
+out=$(printf '%s\n' \
+    'readl 0xE000ED04' \
+    'writel 0x20000000 0x11223344' \
+    'writel 0x20000004 0x55667788' \
+    'writel 0x20000008 0x99aabbcc' \
+    'writel 0x2000000c 0xddeeff00' \
+    'writel 0x20001000 0xdeadbeef' \
+    'writel 0x4000d014 0x20000000' \
+    'writel 0x4000d018 0x20001000' \
+    'writel 0x4000d01c 0x00000001' \
+    'writel 0x4000d000 0x00000001' \
+    'readl 0x20001000' \
+    'readl 0x20001004' \
+    'readl 0x20001008' \
+    'readl 0x2000100c' \
+    'readl 0x4000d008' \
+    'readl 0x4000d004' \
+    'readl 0xE000ED04' \
+    'writel 0x4000d00c 0x00000001' \
+    'readl 0xE000ED04' \
+    'writel 0x4000d008 0x00000002' \
+    'readl 0x4000d008' \
+    'writel 0x4000d008 0x00010001' \
+    'readl 0x4000d008' \
+  | qtest_run "$QTEST_TIMEOUT" sf32lb56x -display none -serial none \
+        -accel qtest)
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check_mask 0x400000 0x0 "AES 前 NVIC 没有挂起中断"
+check 0x11223344 "AES bypass 拷贝第 1 字"
+check 0x55667788 "AES bypass 拷贝第 2 字"
+check 0x99aabbcc "AES bypass 拷贝第 3 字"
+check 0xddeeff00 "AES bypass 拷贝第 4 字"
+check 0x10001    "IRQ 置 DONE_STAT|DONE_RAW_STAT"
+check 0x0        "STATUS.BUSY 恒 0"
+check_mask 0x400000 0x0 "SETTING 掩码为 0 时不出中断"
+check_mask 0x400000 0x400000 "SETTING 置 DONE 掩码后中断线到 NVIC"
+check 0x10001    "只写未置位的 BUS_ERR 不清 DONE（W1C）"
+check 0x0        "IRQ 写回自身清掉 STAT 与 RAW"
+
+echo
 }
 
 qtest_52x_ext() {
@@ -2340,6 +2386,37 @@ check 0x0     "START 后 IRQ 仍是 0（不同步完成）"
 check 0x10001 "推过 1 ms 后 IRQ 置 EOF_STAT|EOF_RAW"
 check 0x0     "EPD 的 EOF 也能按位清掉"
 check 0x0     "COMMAND.RESET 取消已经排队的 EPD EOF"
+
+echo
+echo "[57-6] AES：bypass memcpy 与 DONE 中断（57x 的基址）"
+# 和 56x 的 [19c] 同一套语义；这里只额外钉住 57x 的基址和中断线。
+out=$(printf '%s\n' \
+    'readl 0xE000ED04' \
+    'writel 0x20000000 0x11223344' \
+    'writel 0x20000004 0x55667788' \
+    'writel 0x20000008 0x99aabbcc' \
+    'writel 0x2000000c 0xddeeff00' \
+    'writel 0x5000d014 0x20000000' \
+    'writel 0x5000d018 0x20001000' \
+    'writel 0x5000d01c 0x00000001' \
+    'writel 0x5000d000 0x00000001' \
+    'readl 0x20001000' \
+    'readl 0x2000100c' \
+    'readl 0x5000d008' \
+    'writel 0x5000d00c 0x00000001' \
+    'readl 0xE000ED04' \
+    'writel 0x5000d008 0x00010001' \
+    'readl 0x5000d008' \
+  | qtest_run "$QTEST_TIMEOUT" sf32lb57x -display none -serial none \
+        -accel qtest)
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check_mask 0x400000 0x0 "57x AES 前 NVIC 没有挂起中断"
+check 0x11223344 "57x AES 拷贝第 1 字"
+check 0xddeeff00 "57x AES 拷贝第 4 字"
+check 0x10001    "57x AES IRQ 置 DONE_STAT|DONE_RAW_STAT"
+check_mask 0x400000 0x400000 "57x AES 中断线到 NVIC"
+check 0x0        "57x AES IRQ 写回自身清掉 STAT 与 RAW"
 }
 
 # ------------------------------------------------------------------
