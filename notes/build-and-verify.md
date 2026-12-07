@@ -1034,8 +1034,9 @@ source export.sh
 **看固件访问了哪些没实现的地址**：临时打开 `hw/arm/sifli-sf32lb52x.c` 里的
 `create_unimplemented_device()`（需 `#include "hw/misc/unimp.h"`）。
 
-**拿调用栈**：WSL 里有 ARM 工具链自带的 `arm-none-eabi-gdb`（先用
-`command -v arm-none-eabi-gdb` 确认；本机来自 `~/arm-gnu-toolchain-*/bin`）。
+**拿调用栈**：先 `source <SDK>/export.sh`。SDK 自带的 GCC 工具链会进 PATH，
+`arm-none-eabi-gdb` 随之可用（`command -v arm-none-eabi-gdb` 应指向
+`~/.sifli/tools/arm-none-eabi-gcc/<ver>/bin`），不需要在 WSL 里另放一套。
 QEMU 用 `-S -gdb tcp::1234` 起来，连上去就能看寄存器、内存和调用栈：
 
 ```bash
@@ -1043,10 +1044,10 @@ arm-none-eabi-gdb -q -ex 'target remote :1234' \
     -ex 'info threads' -ex 'thread 1' -ex 'bt'
 ```
 
-58x 的 HCPU/ACPU 在 `info threads` 里各是一个线程，可以分别切过去。没有装
-`gdb-multiarch` 不影响——宿主 gdb 不认识 ARM，要的是这个交叉 gdb。实在没有
-交叉 gdb 时再退回临时 `fprintf(stderr, ...)` 打地址；对象生命周期类的崩溃
-可以顺带看 owner（`memory_region_init_rom()` 会对 owner 做 `DEVICE()`）。
+58x 的 HCPU/ACPU 在 `info threads` 里各是一个线程，可以分别切过去。宿主
+gdb 不一定带 ARM 支持；统一用 SDK 这套交叉 gdb。万一它不可用，再退回临时
+`fprintf(stderr, ...)` 打地址；对象生命周期类的崩溃可以顺带看 owner
+（`memory_region_init_rom()` 会对 owner 做 `DEVICE()`）。
 
 **不开固件就读写外设寄存器**：用 qtest。它的 `writel`/`readl` 走
 `address_space_write/read`，和外设 MMIO 是同一条路，而且在机器建好、复位完成
