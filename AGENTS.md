@@ -15,6 +15,7 @@ A semihosting stub (`qemu-support`'s `qemu_cortex_m33`) is not verification.
 | `notes/sf32lb57x-design.md` | 57x design: third EPIC layout, moved LCDC block, EPD, RC/EFUSE/MPI calibration |
 | `notes/sf32lb58x-design.md` | 58x design: exec-base vs flash-base, two PSRAMs, ITCM/RETM, ramless, DSI |
 | `notes/watch-regression-design.md` | watch regression: state of the four series, the failure points, and the design choices |
+| `notes/sf32lb58x-acpu-design.md` | 58x ACPU: second M33, RAM6-9 image loading, reset release, mailbox/IPC, EPIC IRQ fan-out |
 | `notes/usage.md` | Machine and device command-line usage |
 
 The regression entry points are the three scripts under `notes/`; do not start
