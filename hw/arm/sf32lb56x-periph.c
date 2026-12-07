@@ -333,11 +333,11 @@ static const SifliRegDef sf32lb56x_hpsys_cfg_regs[] = {
      *
      * drv_common.c calls __HAL_SYSCFG_CHECK_REVID(), which is a HAL_ASSERT
      * that REVID is one of 0x03, 0x07 or 0x0f. Reading zero fails it, and
-     * HAL_AssertFailed() is a while(1). Report revision A4, as the 52x model
-     * does; the part identity above it is not something the firmware checks
-     * on this path.
+     * HAL_AssertFailed() is a while(1). Report revision A4.
+     * SID identifies SiFli (0xc2); the SDK's prebuilt font library reads it
+     * and returns failure for anything else.
      */
-    { .off = HPSYS_CFG_IDR, .reset = 0x00000707, .readonly = ~0u },
+    { .off = HPSYS_CFG_IDR, .reset = 0xc2000707, .readonly = ~0u },
 
     { .off = HPSYS_CFG_SCR },
     { .off = HPSYS_CFG_USBCR },

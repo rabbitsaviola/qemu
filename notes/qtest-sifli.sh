@@ -1705,6 +1705,7 @@ check 0x0     "写 1 清后 IRQ 读回 0"
 check 0x50001 "DPIL 掩码关闭：RAW 仍置，STAT 不置"
 check 0x1     "DPI_CTRL 读回 DPI_EN"
 
+echo
 echo "[19b] 56x EXTDMA：压缩拷贝、普通拷贝与中断"
 # 两行、每行 8 像素（2 组、12 字节）。CMPRNDTR 按压缩后的 32 位字计：
 # 两行共 24 字节 = 6 字。行数算多了就会踩到目的区后 24 字节处的哨兵，所以
@@ -1868,6 +1869,18 @@ check 0x10001    "只写未置位的 BUS_ERR 不清 DONE（W1C）"
 check 0x0        "IRQ 写回自身清掉 STAT 与 RAW"
 
 echo
+echo "[19d] 56x HPSYS_CFG.IDR：SID 与 REVID"
+# SDK 预编译的 libTiny_font_gcc.a 在 FT_Init_FreeType 里读 IDR 的 SID，
+# 不是 SiFli (0xc2) 就返回 -1，手表停在没有字体的主菜单。REVID 同时要落在
+# __HAL_SYSCFG_CHECK_REVID() 认的 0x07。
+out=$(printf '%s\n' \
+    'readl 0x4000b004' \
+  | qtest_run "$QTEST_TIMEOUT" sf32lb56x -display none -serial none \
+        -accel qtest)
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check 0xc2000707 "56x IDR = SID 0xc2 | REVID A4"
+
 }
 
 qtest_52x_ext() {
