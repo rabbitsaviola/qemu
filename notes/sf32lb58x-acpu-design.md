@@ -58,9 +58,15 @@ ACPU 的 RT-Thread tick 用 SysTick：`BSP_PM_FREQ_SCALING` 未开，走
 
 **D1 真跑第二颗核。** 新增第二个 `TYPE_ARMV7M` 容器：`num-irq`、
 `num-prio-bits=3`、`cpu-type=cortex-m33`、`init-svtor=init-nsvtor=0x20200000`、
-`cpuclk=sysclk`，`memory` 指向同一个 `sysmem`。两个容器的 NVIC/PPB 各自
-独立，外设 MMIO 与 RAM 共用同一份 MemoryRegion。不新增 “假的 ACPU” 或
-半主机桩。
+`cpuclk=sysclk`。两个容器的 NVIC/PPB 各自独立，外设 MMIO 与 RAM 共用同一份
+地址空间。不新增 “假的 ACPU” 或半主机桩。
+
+`memory` 不能直接指 sysmem：一个 MemoryRegion 只能属于一个 container，第二个
+ARMv7M 接管它会触发 `subregion->container` 断言。ACPU 改用 sysmem 的
+`memory_region_init_alias()`。每颗核还要自己的 DWT，HAL 的延时循环才转。
+machine 的 `default_cpus` 和 `max_cpus` 都设成 2：TCG 按 `smp.max_cpus` 分配
+per-CPU context 表，只改 `max_cpus` 时第二颗核起线程会断言；`min_cpus` 也设 2，
+这样 `-smp 1` 会直接报错而不是走到断言。
 
 **D2 ACPU 镜像装载。** machine 补 RAM6–RAM9（512 KB，`0x20200000`）。
 验收命令用 `-device loader,file=<build>/acpu/output/acpu.bin,addr=0x20200000`
@@ -69,10 +75,16 @@ ACPU 的 RT-Thread tick 用 SysTick：`BSP_PM_FREQ_SCALING` 未开，走
 是同一类简化；不把 bootloader 一起建模。
 
 **D3 复位保持/释放。** 第二颗核创建后保持 halted，直到 HPSYS_RCC 的
-`RSTR2.ACPU`（bit 31）被清零。`sf32lb58x-periph.c` 的 HPSYS_RCC 表加写
-钩子：`HAL_RCC_ResetACPU()` 置位时保持 halted，`HAL_RCC_ReleaseACPU()`
-清零时 `cpu_reset()` 并从 `0x20200000` 取向量后放开运行。用寄存器写入
-而不是 `-global` 开关，是因为固件自己决定何时上电。
+`RSTR2.ACPU`（bit 31）被清零。机制是 regbank 的通用写通知：
+`sifli_regbank_set_write_notify()` 由 machine 在 HPSYS_RCC 的 bank 上注册，
+`HAL_RCC_ResetACPU()` 置位时保持 halted，`HAL_RCC_ReleaseACPU()` 清零时
+`cpu_reset()` 并从 `0x20200000` 取向量后放开运行；`sf32lb58x-periph.c` 的
+寄存器表本身不用改。两个边沿都复位；
+复位和 halted 变更通过 `async_run_on_cpu()` 投到 ACPU 自己的线程——MTTCG 下
+写这个 MMIO 的是 HCPU 线程，直接改另一颗核的状态不是线程安全的。用寄存器
+写入而不是 `-global` 开关，是因为固件自己决定何时上电。ACPU 还要调一次
+`armv7m_load_kernel(..., NULL, ...)`：它同时负责注册 M-profile CPU 的系统
+复位处理器，不传内核时只注册这一项。
 
 **D4 mailbox。** 新增 `sifli-mailbox`（MAILBOX1 布局：4 通道 ×
 {IER,ITR,ICR,ISR,MISR,EXR}，`register.h:723-733`）。语义：
@@ -92,8 +104,9 @@ MAILBOX2（`0x50002000`，LCPU）不在本任务内；先只映射 MAILBOX1，LC
 通道（C1/C2）存寄存器不产生行为，并在注释里写明。
 
 **D5 EPIC 中断分叉。** ACPU 的 render-list 等待由 `EPIC_IRQn` 唤醒，同一个
-EPIC 设备的 IRQ 要同时进 HCPU 和 ACPU 的 NVIC（`qemu_irq_split()` 或设备
-加第二个输出）。LCD 面板帧完成的路径仍在 HCPU，不改。
+EPIC 设备的 IRQ 要同时进 HCPU 和 ACPU 的 NVIC。本树的 QEMU 没有
+`qemu_irq_split()`，所以 EPIC 加第二个 `qemu_irq` 输出，machine 把它接到
+ACPU 的 IRQ 62。LCD 面板帧完成的路径仍在 HCPU，不改。
 
 **D6 其他外设。** ACPU 镜像的 rtconfig 里还有 UART4 console、LPTIM2
 hwtimer、DMA、GPIO、SPI flash、AES。它们和 HCPU 共用同一份模型：
@@ -150,10 +163,11 @@ B=~/code/sifli-sdk/example/multimedia/lvgl/watch/project/build_sf32lb58-lcd_n16r
 
 ## 状态
 
-- 2026-12-07：设计写入；单核路径已能让 58x watch 到 `Trans-anim finish`
-  （板级配置临时改成 `SINGLE_CORE`，已还原）。实现已开始：RAM6–9、第二颗
-  M33、RSTR2.ACPU 释放、MAILBOX1 和 EPIC 中断分叉进了 machine，模块测试
-  与双核 watch 验收尚未完成。
+- 2026-12-07：设计与实现完成。qtest `[19f]`/`[19g]` 覆盖 RAM6-9、mailbox
+  的方向与掩码；verify `[8c]` 用 TCG 让 HCPU 写 `RSTR2.ACPU` 释放第二颗核，
+  ACPU 自己从 RAM6 取向量，响应 EPIC 的 IRQ 62 和 mailbox 的 C3→IRQ 78，
+  再用 C4 回执到 HCPU 的 IRQ 78。58x 默认双核 watch 的端到端还没有跑，
+  下一步用它做验收。
 - 默认双核固件复现：`Trans-anim setup done` 后
   `Assertion failed at function:acpu_run_task, line number:143`；串口另有
   `[I/FAL] The FAL MTD NOR device (acpu) created successfully`，说明 flash

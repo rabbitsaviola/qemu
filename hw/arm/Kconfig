@@ -175,6 +175,7 @@ config SIFLI_SF32LB58X
     select SIFLI_RAMLESS
     select SIFLI_I2C
     select SIFLI_GPIO
+    select SIFLI_MAILBOX
     # The board's I2C slaves -- a touch controller among them -- are -device
     # only, so the SoC ships the group of user-pluggable devices rather than
     # naming any particular one.

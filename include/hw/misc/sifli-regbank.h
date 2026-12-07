@@ -205,6 +205,16 @@ struct SifliRegBankState {
      * leaves this NULL, and its hooks check before reaching through it.
      */
     SifliRegBankState *peer;
+
+    /*
+     * Optional. Called after a write has been applied, with the register's
+     * value before and after. This is for registers whose value drives
+     * something outside the bank: the 58x RCC's RSTR2.ACPU releases the
+     * second CPU, and only the machine knows what that CPU is.
+     */
+    void (*write_notify)(void *opaque, uint32_t off, uint32_t old,
+                         uint32_t value);
+    void *write_notify_opaque;
 };
 
 /*
@@ -242,5 +252,16 @@ void sifli_regbank_set_tick_clock(SifliRegBankState *s, Clock *clk);
  * when it is set. See the peer field above.
  */
 void sifli_regbank_set_peer(SifliRegBankState *s, SifliRegBankState *peer);
+
+/*
+ * Watch writes to this bank. Call before the guest can write it; the machine
+ * does this right after creating the banks. The callback sees offsets the
+ * table defines, with the value before and after the write. See the
+ * write_notify field above.
+ */
+void sifli_regbank_set_write_notify(SifliRegBankState *s,
+                                    void (*fn)(void *opaque, uint32_t off,
+                                               uint32_t old, uint32_t value),
+                                    void *opaque);
 
 #endif /* HW_MISC_SIFLI_REGBANK_H */

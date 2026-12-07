@@ -77,6 +77,13 @@
  */
 #define SF32LB58X_SRAM_BASE         0x20000000ULL
 #define SF32LB58X_SRAM_SIZE         (2048 * KiB)
+/*
+ * RAM6-9, the ACPU's RAM: four 128K banks directly above the HCPU's 2 MB
+ * window. The ACPU vector table and image start at the base; the bootloader
+ * copies acpu.bin there from flash on a real board.
+ */
+#define SF32LB58X_ACPU_RAM_BASE     0x20200000ULL
+#define SF32LB58X_ACPU_RAM_SIZE     (512 * KiB)
 #define SF32LB58X_ITCM_BASE         0x00010000ULL
 #define SF32LB58X_ITCM_SIZE         (64 * KiB)
 #define SF32LB58X_RETM_BASE         0x00020000ULL
@@ -109,6 +116,7 @@
 #define SF32LB58X_GPTIM1_BASE       0x40010000ULL
 #define SF32LB58X_GPTIM2_BASE       0x40011000ULL
 #define SF32LB58X_DMAC1_BASE        0x40001000ULL
+#define SF32LB58X_MAILBOX1_BASE     0x40002000ULL
 #define SF32LB58X_DMAC2_BASE        0x40018000ULL
 #define SF32LB58X_DMAC3_BASE        0x50001000ULL
 #define SF32LB58X_EXTDMA_BASE       0x40017000ULL
@@ -272,6 +280,11 @@ extern const unsigned sf32lb58x_num_i2cs;
 #define SF32LB58X_IRQ_I2C6          20
 #define SF32LB58X_IRQ_I2C7          21
 #define SF32LB58X_IRQ_EPIC          62
+/*
+ * Mailbox1 channel C4 (ACPU to HCPU) and C3 (HCPU to ACPU) both raise line
+ * 78, each on its own core. The mailbox model has one output per direction.
+ */
+#define SF32LB58X_IRQ_MAILBOX1      78
 #define SF32LB58X_IRQ_LCDC1         63
 #define SF32LB58X_IRQ_PTC1          68
 #define SF32LB58X_IRQ_EXTDMA        77

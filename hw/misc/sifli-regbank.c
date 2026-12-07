@@ -134,6 +134,15 @@ void sifli_regbank_set_peer(SifliRegBankState *s, SifliRegBankState *peer)
     s->peer = peer;
 }
 
+void sifli_regbank_set_write_notify(SifliRegBankState *s,
+                                    void (*fn)(void *opaque, uint32_t off,
+                                               uint32_t old, uint32_t value),
+                                    void *opaque)
+{
+    s->write_notify = fn;
+    s->write_notify_opaque = opaque;
+}
+
 /* Used by the alias redirection in sifli_regbank_write(). */
 static void sifli_regbank_set_bits(SifliRegBankState *s, uint32_t off,
                                    uint32_t bits)
@@ -193,7 +202,7 @@ static void sifli_regbank_write(void *opaque, hwaddr addr, uint64_t val,
 {
     SifliRegBankState *s = opaque;
     const SifliRegDef *r;
-    uint32_t field, ordinary, v, t;
+    uint32_t field, ordinary, v, t, old;
     int i = sifli_regbank_find(s, addr);
 
     if (i < 0) {
@@ -204,6 +213,7 @@ static void sifli_regbank_write(void *opaque, hwaddr addr, uint64_t val,
     }
 
     r = &s->def->regs[i];
+    old = s->regs[i];
 
     /*
      * Sub-word accesses are re-based onto the containing 32-bit register,
@@ -230,7 +240,7 @@ static void sifli_regbank_write(void *opaque, hwaddr addr, uint64_t val,
         if (clr) {
             sifli_regbank_clear_bits(s, r->alias, clr);
         }
-        return;
+        goto notify;
     }
 
     /*
@@ -238,7 +248,7 @@ static void sifli_regbank_write(void *opaque, hwaddr addr, uint64_t val,
      * registers whose effect is something other than storage.
      */
     if (s->def->write_hook && s->def->write_hook(s, r->off, v)) {
-        return;
+        goto notify;
     }
 
     ordinary = ~(r->readonly | r->w1c) & field;
@@ -249,6 +259,11 @@ static void sifli_regbank_write(void *opaque, hwaddr addr, uint64_t val,
     t = (t & ~ordinary) | (v & ordinary);
 
     s->regs[i] = t;
+
+notify:
+    if (s->write_notify) {
+        s->write_notify(s->write_notify_opaque, r->off, old, s->regs[i]);
+    }
 }
 
 static const MemoryRegionOps sifli_regbank_ops = {

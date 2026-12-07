@@ -36,6 +36,7 @@
 #include "qapi/error.h"
 #include "qapi/visitor.h"
 #include "hw/boards.h"
+#include "hw/core/cpu.h"
 #include "hw/qdev-clock.h"
 #include "hw/qdev-properties.h"
 #include "hw/arm/boot.h"
@@ -51,6 +52,7 @@
 #include "hw/i2c/sifli-i2c.h"
 #include "hw/misc/armv7m_dwt.h"
 #include "hw/misc/sifli-gpio.h"
+#include "hw/misc/sifli-mailbox.h"
 #include "hw/misc/sifli-regbank.h"
 #include "hw/misc/sifli-sbus.h"
 #include "system/system.h"
@@ -63,6 +65,14 @@ struct Sifli58xMachineState {
     MachineState parent;
 
     ARMv7MState armv7m;
+    ARMv7MState acpu;
+    MemoryRegion acpu_ram;
+    /*
+     * A memory region can be a subregion of only one container, and each
+     * ARMv7M puts its board memory into its own container. The ACPU therefore
+     * gets an alias of the system memory rather than the region itself.
+     */
+    MemoryRegion acpu_sysmem;
     MemoryRegion flash;
     MemoryRegion flash_sbus;
     MemoryRegion sram;
@@ -258,6 +268,49 @@ static void sifli_set_ezip_tool(Object *obj, const char *value, Error **errp)
     s->ezip_tool = g_strdup(value);
 }
 
+/* HPSYS_RCC.RSTR2, from sf32lb58x-periph.c, and the ACPU hold bit in it. */
+#define HPSYS_RCC_RSTR2_OFF     0x04
+#define HPSYS_RCC_RSTR2_ACPU    (1u << 31)
+
+/*
+ * RSTR2.ACPU is the ACPU's reset and run control. Setting it holds the core
+ * in reset; clearing it lets the core run from the vector table the image
+ * put at RAM6. Both edges reset the core. The work runs on the ACPU's own
+ * thread: with MTTCG the HCPU is the one taking this MMIO write, and CPU
+ * state may only be changed from the target's thread.
+ */
+static void sifli58x_acpu_reset_work(CPUState *cpu, run_on_cpu_data data)
+{
+    /*
+     * Reload SP and PC from the image's vector table. start-powered-off
+     * leaves the core halted, which is the hold state; only the release
+     * clears halted.
+     */
+    cpu_reset(cpu);
+    cpu->halted = data.host_int != 0;
+}
+
+static void sifli58x_rcc_write_notify(void *opaque, uint32_t off,
+                                      uint32_t old, uint32_t value)
+{
+    Sifli58xMachineState *s = opaque;
+    bool was_held, now_held;
+    CPUState *cpu;
+
+    if (off != HPSYS_RCC_RSTR2_OFF) {
+        return;
+    }
+    was_held = (old & HPSYS_RCC_RSTR2_ACPU) != 0;
+    now_held = (value & HPSYS_RCC_RSTR2_ACPU) != 0;
+    if (was_held == now_held) {
+        return;
+    }
+
+    cpu = CPU(s->acpu.cpu);
+    async_run_on_cpu(cpu, sifli58x_acpu_reset_work,
+                     RUN_ON_CPU_HOST_INT(now_held));
+}
+
 static void sifli_sf32lb58x_init(MachineState *machine)
 {
     Sifli58xMachineState *s = SIFLI_SF32LB58X_MACHINE(machine);
@@ -335,6 +388,16 @@ static void sifli_sf32lb58x_init(MachineState *machine)
     memory_region_init_ram(&s->sram, NULL, "sifli.sram",
                            SF32LB58X_SRAM_SIZE, &error_fatal);
     memory_region_add_subregion(sysmem, SF32LB58X_SRAM_BASE, &s->sram);
+
+    /*
+     * RAM6-9, where the ACPU image runs. On a real board the bootloader
+     * copies acpu.bin here from its flash partition; the test and acceptance
+     * commands load the image directly instead (sf32lb58x-acpu-design.md).
+     */
+    memory_region_init_ram(&s->acpu_ram, NULL, "sifli.acpu-ram",
+                           SF32LB58X_ACPU_RAM_SIZE, &error_fatal);
+    memory_region_add_subregion(sysmem, SF32LB58X_ACPU_RAM_BASE,
+                                &s->acpu_ram);
 
     /*
      * ITCM and RETM live below the RAM windows on this series, and the
@@ -474,13 +537,58 @@ static void sifli_sf32lb58x_init(MachineState *machine)
     }
 
     /*
+     * The ACPU: a second Cortex-M33 with its own NVIC, SysTick and PPB,
+     * sharing this machine's address space. Firmware holds it in reset
+     * through HPSYS_RCC.RSTR2.ACPU and releases it when it has loaded the
+     * image into RAM6; start-powered-off keeps it halted until then. The
+     * vector table is the first word of that image, so both initial vector
+     * addresses point at RAM6.
+     */
+    object_initialize_child(OBJECT(s), "acpu", &s->acpu, TYPE_ARMV7M);
+    memory_region_init_alias(&s->acpu_sysmem, NULL, "sifli.acpu-sysmem",
+                             sysmem, 0, UINT64_MAX);
+    {
+        DeviceState *acpu = DEVICE(&s->acpu);
+
+        qdev_prop_set_uint32(acpu, "num-irq", SF32LB58X_NUM_IRQ);
+        qdev_prop_set_uint8(acpu, "num-prio-bits", 3);
+        qdev_prop_set_string(acpu, "cpu-type",
+                             ARM_CPU_TYPE_NAME("cortex-m33"));
+        qdev_prop_set_uint32(acpu, "init-svtor", SF32LB58X_ACPU_RAM_BASE);
+        qdev_prop_set_uint32(acpu, "init-nsvtor", SF32LB58X_ACPU_RAM_BASE);
+        qdev_prop_set_bit(acpu, "start-powered-off", true);
+        qdev_connect_clock_in(acpu, "cpuclk", s->sysclk);
+        qdev_connect_clock_in(acpu, "refclk", s->systickclk);
+        object_property_set_link(OBJECT(&s->acpu), "memory",
+                                 OBJECT(&s->acpu_sysmem), &error_abort);
+        sysbus_realize(SYS_BUS_DEVICE(&s->acpu), &error_fatal);
+    }
+
+    /*
+     * The ACPU runs the same HAL delay loops as the HCPU, so it needs the
+     * same DWT counter in its own PPB. See the HCPU's block above.
+     */
+    {
+        DeviceState *dwt = qdev_new(TYPE_ARMV7M_DWT);
+
+        qdev_connect_clock_in(dwt, "clk", s->sysclk);
+        object_property_add_child(OBJECT(machine), "acpu-dwt", OBJECT(dwt));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dwt), &error_fatal);
+        memory_region_add_subregion_overlap(&s->acpu.container,
+                                            ARMV7M_DWT_BASE,
+                                            sysbus_mmio_get_region(
+                                                SYS_BUS_DEVICE(dwt), 0),
+                                            0);
+    }
+
+    /*
      * Peripherals.
      *
      * The configuration blocks -- RCC, AON, PMUC, RTC -- carry no behaviour,
      * so they are table-driven: one sifli-regbank device per block, told which
      * table to use and where to live. The tables are in sf32lb58x-periph.c.
      */
-    SifliRegBankState *aon = NULL, *pmuc = NULL;
+    SifliRegBankState *aon = NULL, *pmuc = NULL, *hpsys_rcc = NULL;
 
     for (i = 0; i < sf32lb58x_num_reg_banks; i++) {
         const Sf32lb58xRegBank *b = &sf32lb58x_reg_banks[i];
@@ -493,6 +601,8 @@ static void sifli_sf32lb58x_init(MachineState *machine)
             aon = SIFLI_REGBANK(dev);
         } else if (!strcmp(b->bank, "sf32lb58x.pmuc")) {
             pmuc = SIFLI_REGBANK(dev);
+        } else if (!strcmp(b->bank, "sf32lb58x.hpsys_rcc")) {
+            hpsys_rcc = SIFLI_REGBANK(dev);
         }
 
         /*
@@ -519,6 +629,31 @@ static void sifli_sf32lb58x_init(MachineState *machine)
      * sf32lb58x_gtimr_hz().
      */
     sifli_regbank_set_peer(aon, pmuc);
+
+    /*
+     * RSTR2.ACPU is how the firmware starts and stops the second core.
+     * HAL_RCC_ResetACPU() sets it; HAL_RCC_ReleaseACPU() clears it after the
+     * image is in place.
+     */
+    sifli_regbank_set_write_notify(hpsys_rcc, sifli58x_rcc_write_notify, s);
+
+    /*
+     * MAILBOX1: C4 carries ACPU-to-HCPU and C3 HCPU-to-ACPU; the model gives
+     * each direction its own output, wired to the receiving core's line 78.
+     */
+    {
+        DeviceState *mbox = qdev_new(TYPE_SIFLI_MAILBOX);
+
+        object_property_add_child(OBJECT(machine), "mailbox1", OBJECT(mbox));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(mbox), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(mbox), 0, SF32LB58X_MAILBOX1_BASE);
+        sysbus_connect_irq(SYS_BUS_DEVICE(mbox), 0,
+                           qdev_get_gpio_in(armv7m,
+                                            SF32LB58X_IRQ_MAILBOX1));
+        sysbus_connect_irq(SYS_BUS_DEVICE(mbox), 1,
+                           qdev_get_gpio_in(DEVICE(&s->acpu),
+                                            SF32LB58X_IRQ_MAILBOX1));
+    }
 
     /*
      * All three DMA controllers, with all eight channels of each. DMAC1 and
@@ -667,6 +802,14 @@ static void sifli_sf32lb58x_init(MachineState *machine)
         sysbus_mmio_map(SYS_BUS_DEVICE(epic), 0, SF32LB58X_EPIC_BASE);
         sysbus_connect_irq(SYS_BUS_DEVICE(epic), 0,
                            qdev_get_gpio_in(armv7m, SF32LB58X_IRQ_EPIC));
+        /*
+         * The ACPU waits on the same end-of-frame for the render list it
+         * submitted, so the second output goes to its NVIC. See the EPIC's
+         * irq_acpu.
+         */
+        sysbus_connect_irq(SYS_BUS_DEVICE(epic), 1,
+                           qdev_get_gpio_in(DEVICE(&s->acpu),
+                                            SF32LB58X_IRQ_EPIC));
 
         sysbus_realize_and_unref(SYS_BUS_DEVICE(ezip), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(ezip), 0, SF32LB58X_EZIP1_BASE);
@@ -730,6 +873,15 @@ static void sifli_sf32lb58x_init(MachineState *machine)
      */
     armv7m_load_kernel(s->armv7m.cpu, machine->kernel_filename,
                        s->exec_base, s->psram_size);
+
+    /*
+     * The ACPU has no kernel to load here -- the bootloader (or, in tests,
+     * -device loader) puts its image in RAM6 -- but this call is also what
+     * registers an M-profile CPU's system reset handler; passing NULL only
+     * registers it. See the comment in hw/arm/armv7m.c.
+     */
+    armv7m_load_kernel(s->acpu.cpu, NULL, SF32LB58X_ACPU_RAM_BASE,
+                       SF32LB58X_ACPU_RAM_SIZE);
 }
 
 static void sifli_sf32lb58x_class_init(ObjectClass *oc, const void *data)
@@ -744,7 +896,14 @@ static void sifli_sf32lb58x_class_init(ObjectClass *oc, const void *data)
     mc->init = sifli_sf32lb58x_init;
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-m33");
     mc->valid_cpu_types = valid_cpu_types;
-    mc->max_cpus = 1;
+    /*
+     * HCPU and ACPU. TCG sizes its per-CPU context table from the default
+     * CPU count, so this has to be 2 as well as max_cpus; min_cpus rejects
+     * -smp 1, which would leave the ACPU without a TCG context.
+     */
+    mc->default_cpus = 2;
+    mc->min_cpus = 2;
+    mc->max_cpus = 2;
 
     /*
      * Accesses to unimplemented peripherals read back as zero instead of

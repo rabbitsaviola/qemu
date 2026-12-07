@@ -128,8 +128,10 @@ RGB444 量化范围内。
    的全局 `COENG_CFG`，把 EZIP 压缩流当 ARGB8888 读，图标区和文字区因此
    是噪声。
 
-板级默认的 `DUAL_CORE_HCPU` 构建仍停在 `acpu_run_task` 超时，因为 ACPU
-没跑；ACPU 设计见 `notes/sf32lb58x-acpu-design.md`。
+板级默认的 `DUAL_CORE_HCPU` 构建要第二颗核跑起来。ACPU 已建模：RAM6–9、
+`RSTR2.ACPU` 释放、MAILBOX1 和 EPIC 中断分叉都在 `sf32lb58x` machine 里，
+模块检查 qtest `[19f]`/`[19g]` 与 verify `[8c]` 已通过；默认双核 watch 的端到
+端还没有跑。设计见 `notes/sf32lb58x-acpu-design.md`。
 
 ## 设计取舍与结果
 
@@ -145,10 +147,11 @@ LCDC EOF，而是 `drv_lcd_fb.c` 的 AES bypass 拷贝；56x 的整屏 flush 同
 才暴露出第二个缺口（AES 拷贝），见 D1。原先“写路径踩 FT 堆”的假设被
 证伪。
 
-**D3（58x）ACPU 还是单核**：单核构建已把 UI 路径打通，但板级默认是
-`DUAL_CORE_HCPU`，验收必须回到默认构建。ACPU 需要第二颗 M33、RAM6–9、
-Mailbox/IPC 和 EPIC 中断分叉，单独设计：
-`notes/sf32lb58x-acpu-design.md`。在 ACPU 通过之前，`[19]` 不加入。
+**D3（58x）ACPU**：单核构建已把 UI 路径打通，但板级默认是
+`DUAL_CORE_HCPU`，验收必须回到默认构建。ACPU 的第二颗 M33、RAM6–9、
+Mailbox/IPC 和 EPIC 中断分叉已按 `notes/sf32lb58x-acpu-design.md` 建模，
+并有模块检查；剩下的验收是默认双核固件跑到 `Trans-anim finish`，之后再
+加入 `[19]`。
 
 **D4（验证项）**：四系列都能过之后再在 `verify-sifli.sh` 加 `[19]`，用
 `SIFLI_WATCH52_FW` / `...56...` / `...57...` / `...58...` 覆盖固件路径，缺
@@ -162,17 +165,17 @@ Mailbox/IPC 和 EPIC 中断分叉，单独设计：
 AES bypass 的完成与 W1C 在 qtest `[19c]`（56x）/ `[57-6]`（57x），56x 真实
 flush 另由 `[12]` 端到端覆盖；EXTDMA 的压缩拷贝、普通 memcpy 和中断在
 qtest `[19b]`（56x）与 `[19e]`（58x 的映射和 IRQ 接线）；58x 每层
-`CFG.EZIP_EN` 在 qtest `[18b]`（无帧时该层必须跳过，不能回退去读 SRC）。
-这些检查都做过变异验证。`[19]` 仍等 ACPU 双核固件，端到端覆盖
-LVGL→EPIC→LCDC。
+`CFG.EZIP_EN` 在 qtest `[18b]`（无帧时该层必须跳过，不能回退去读 SRC）；
+ACPU 的 RAM6–9 与 mailbox 方向/掩码在 qtest `[19f]`/`[19g]`，第二颗核起跑、
+EPIC IRQ 62 和 mailbox IRQ 78 进它的 NVIC 在 verify `[8c]`。
+这些检查都做过变异验证。`[19]` 仍等默认双核 watch 的端到端验证。
 
 ## 新会话怎么开始
 
 1. 读这份文档、`AGENTS.md`、`notes/build-and-verify.md` §⑦、
    `notes/peripherals.md` §9（LCDC/EPIC）和 §12（跨系列差异）。
 2. 重建四份固件，用本文的命令复现 52x/56x/57x 与 58x 单核通过。
-3. 按 `notes/sf32lb58x-acpu-design.md` 实现 ACPU，先把默认双核固件跑过
-   `Trans-anim finish`。
+3. 用默认双核固件跑 58x，确认 ACPU 起来并到 `Trans-anim finish`。
 4. 把 `[19]` 加进 `verify-sifli.sh`，更新 `notes/build-and-verify.md` 的
    项数和命令表，跑完整套 verify；最后做一次 mutation（比如去掉 mailbox
    ITR 的 ISR 置位）确认检查会挂。

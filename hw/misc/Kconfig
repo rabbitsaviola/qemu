@@ -201,6 +201,9 @@ config SIFLI_GPIO
 config SIFLI_AES
     bool
 
+config SIFLI_MAILBOX
+    bool
+
 config SIFIVE_TEST
     bool
 

@@ -2734,6 +2734,89 @@ check 0xa000fff0 "58x 压缩拷贝：第 2 组 RGB444"
 check 0x95e5cc14 "58x 压缩拷贝：第 3 组 RGB444"
 check 0x3 "58x ISR 置 GIF|TCIF"
 check_mask 0x400000 0x400000 "58x EXTDMA 中断线到 NVIC"
+
+echo
+echo "[19f] 58x ACPU：RAM6-9 窗口"
+# ACPU 的代码、向量表和 IPC 队列都在 RAM6-9（0x20200000 起 512 KB），
+# 与 HCPU 的 RAM0-5 相邻但不相交。这里钉两个窗口的边界字，回归成同一块
+# 内存或漏掉末端一个字都会挂。
+out=$(printf '%s\n' \
+    'writel 0x20200000 0x13572468' \
+    'writel 0x20240000 0x2468ace0' \
+    'writel 0x2027fffc 0xace0f00d' \
+    'writel 0x201ffffc 0x5a5a5a5a' \
+    'writel 0x20280000 0xdeadbeef' \
+    'readl 0x20200000' \
+    'readl 0x20240000' \
+    'readl 0x2027fffc' \
+    'readl 0x201ffffc' \
+    'readl 0x20280000' \
+  | qtest_run "$QTEST_TIMEOUT" sf32lb58x -display none -serial none \
+        -accel qtest)
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check 0x13572468 "RAM6 起点可读写"
+check 0x2468ace0 "RAM6-9 中段可读写"
+check 0xace0f00d "RAM9 末字可读写"
+check 0x5a5a5a5a "HCPU SRAM 末字不受影响（窗口不相交）"
+check 0x0 "RAM6-9 不越过 0x20280000（512 KB 上界）"
+
+echo
+echo "[19g] 58x MAILBOX1：通道方向、掩码与中断线"
+# 通道 C3 是 HCPU→ACPU、C4 是 ACPU→HCPU，两个方向各自一条 IRQ 78。模型必须
+# 让 C4 只拉起 HCPU 的挂起位、C3 只到 ACPU；ITR 置位、ICR 清除、MISR 受 IER
+# 掩码、ISR 由硬件维护。C4 的寄存器在 0x40002048。
+#
+# NVIC 的外部中断挂起位在上升沿锁存，只有异常返回才清（armv7m_nvic.c:954），
+# 所以这里只查"线上拉了"，不查清掉后回落；C3 的方向另开一次会话，基线干净。
+out=$(printf '%s\n' \
+    'readl 0xE000ED04' \
+    'writel 0x4000204c 0x00000001' \
+    'readl 0x40002054' \
+    'readl 0x40002058' \
+    'readl 0xE000ED04' \
+    'writel 0x40002048 0x00000001' \
+    'readl 0x40002048' \
+    'readl 0xE000ED04' \
+    'writel 0x40002050 0x00000001' \
+    'readl 0x40002054' \
+    'writel 0x40002054 0xffffffff' \
+    'readl 0x40002054' \
+    'writel 0x4000205c 0x12345678' \
+    'readl 0x4000205c' \
+  | qtest_run "$QTEST_TIMEOUT" sf32lb58x -display none -serial none \
+        -accel qtest)
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check_mask 0x400000 0x0 "初始 NVIC 没有挂起中断"
+check 0x1 "C4 ITR 置 ISR"
+check 0x0 "IER 为 0 时 MISR 不置"
+check_mask 0x400000 0x0 "掩码为 0 时中断不出线"
+check 0x1 "C4 IER 读回"
+check_mask 0x400000 0x400000 "C4 中断线到 HCPU"
+check 0x0 "C4 ICR 清掉 ISR"
+check 0x0 "ISR 由硬件维护，写不进去"
+check 0x12345678 "EXR 互斥字可读写"
+
+out=$(printf '%s\n' \
+    'readl 0xE000ED04' \
+    'writel 0x40002034 0x00000002' \
+    'readl 0x4000203c' \
+    'readl 0x40002040' \
+    'readl 0xE000ED04' \
+    'writel 0x40002030 0x00000002' \
+    'readl 0x40002040' \
+    'readl 0xE000ED04' \
+  | qtest_run "$QTEST_TIMEOUT" sf32lb58x -display none -serial none \
+        -accel qtest)
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check_mask 0x400000 0x0 "C3 会话初始 NVIC 干净"
+check 0x2 "C3 ITR 置 ISR"
+check 0x0 "C3 IER 为 0 时 MISR 不置"
+check_mask 0x400000 0x0 "C3 只到 ACPU，不拉 HCPU 的线"
+check 0x2 "C3 IER 置位后 MISR 读回 ISR"
+check_mask 0x400000 0x0 "置掩码后 C3 仍不拉 HCPU 的线"
 }
 
 case "$SERIES" in

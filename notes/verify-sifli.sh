@@ -324,6 +324,8 @@ hw/misc/sifli-regbank.c
 include/hw/misc/sifli-regbank.h
 hw/misc/sifli-aes.c
 include/hw/misc/sifli-aes.h
+hw/misc/sifli-mailbox.c
+include/hw/misc/sifli-mailbox.h
 hw/display/sifli-lcdc.c
 include/hw/display/sifli-lcdc.h
 hw/display/sifli-lcd-panel.c
@@ -864,6 +866,183 @@ PYEOF
 
     decomp_check sf32lb56x
     decomp_check sf32lb58x
+fi
+echo
+
+echo "[8c] 58x ACPU：第二颗 M33 从 RAM6 取向量并执行"
+# [19f]/[19g] 只证明 RAM6-9 和 mailbox 的寄存器语义；它们不证明 machine 真的
+# 创建了第二颗核、RSTR2.ACPU 的释放路径接上了、核会从 0x20200000 取向量。
+# 这里让 HCPU 跑一段桩代码：写 RSTR2.ACPU=1，在 hold 和 release 之间把 ACPU
+# 的向量表写进 RAM6 起点（和 bootloader 重启后拷镜像的顺序一致），再清 0
+# 释放；等 ACPU 的就绪标志后，触发一次 EPIC EOF 和 mailbox C3。ACPU 的复位
+# 代码打开 IRQ 62/78 后写就绪标志并自旋，两个 handler 各写一个魔数；IRQ 78
+# 的 handler 再用 C4 回一条，HCPU 自己的 IRQ 78 handler 写回执。四个字都对，
+# 才说明第二颗核真的起跑、EPIC 分叉和 mailbox 两个方向都经过真实 NVIC。
+#
+# 两颗核都用 -device loader 直接装入，绕开 bootloader。HCPU 的向量表在
+# exec-base（默认 PSRAM 0x60000000），和 -kernel 的落点一致。
+if [ ! -x "$BUILD/qemu-system-arm" ]; then
+    skip "二进制不存在"
+elif ! command -v nc >/dev/null 2>&1 || ! nc -h 2>&1 | grep -q -- '-U'; then
+    skip "没有支持 -U 的 nc，发不了 cont/stop 给 monitor"
+elif ! command -v python3 >/dev/null 2>&1; then
+    skip "没有 python3，生成不了测试镜像"
+else
+    dir=$(mktemp -d)
+    python3 - "$dir" <<'PY'
+import struct
+import sys
+
+out = sys.argv[1]
+
+def ldr(rt, target, at):
+    imm = target - ((at + 4) & ~3)
+    assert 0 <= imm <= 1020 and imm % 4 == 0
+    return 0x4800 | (rt << 8) | imm // 4
+
+def build(start, insns, lits):
+    """insns: ('ldr',rt,li) ('movs',rt,imm) ('str',rn,rt) ('ldrr',rt,rn)
+    ('cmp0',rt) ('raw',hw) ('bx',) ('b',); 每个 ldr 取字面量池里的一项。"""
+    pool = (start + 2 * len(insns) + 3) & ~3
+    buf = bytearray()
+    for i, ins in enumerate(insns):
+        at = start + 2 * i
+        k = ins[0]
+        if k == 'ldr':
+            buf += struct.pack('<H', ldr(ins[1], pool + 4 * ins[2], at))
+        elif k == 'movs':
+            buf += struct.pack('<H', 0x2000 | (ins[1] << 8) | ins[2])
+        elif k == 'str':
+            buf += struct.pack('<H', 0x6000 | (ins[1] << 3) | ins[2])
+        elif k == 'ldrr':
+            buf += struct.pack('<H', 0x6800 | (ins[2] << 3) | ins[1])
+        elif k == 'cmp0':
+            buf += struct.pack('<H', 0x2800 | (ins[1] << 8))
+        elif k == 'raw':
+            buf += struct.pack('<H', ins[1])
+        elif k == 'bx':
+            buf += struct.pack('<H', 0x4770)
+        elif k == 'b':
+            buf += struct.pack('<H', 0xe7fe)
+    buf += b'\0' * (pool - (start + 2 * len(insns)))
+    for v in lits:
+        buf += struct.pack('<I', v)
+    return bytes(buf)
+
+# ACPU: 只装代码，向量表由 HCPU 在 hold 和 release 之间写进 RAM6 起点。
+# 这样"release 时 cpu_reset() 重读向量表"才真的被验到；若向量表也交给
+# -device loader，开机复位会提前读到它，删掉 release 里的 cpu_reset() 测试
+# 也照样过。代码从 0x20200200 开始；复位后先置就绪标志 1，再在 NVIC 打开
+# IRQ 62 (EPIC) 和 IRQ 78 (mailbox)，然后自旋。两个 handler 各写一个魔数；
+# IRQ 62 的 handler 把 EPIC EOF_IRQ 的状态位一起写 1 清，否则电平中断一直重入。
+acpu = bytearray(0x100)
+
+reset = build(0x20200200, [
+    ('ldr', 0, 0), ('movs', 1, 1), ('str', 0, 1),      # ready = 1
+    ('ldr', 0, 1), ('ldr', 1, 2), ('str', 0, 1),       # ISER1: IRQ 62
+    ('ldr', 0, 3), ('ldr', 1, 4), ('str', 0, 1),       # ISER2: IRQ 78
+    ('b',),
+], [0x20201000, 0xE000E104, 0x40000000, 0xE000E108, 0x4000])
+acpu[0x00:0x00 + len(reset)] = reset
+
+h62 = build(0x20200240, [
+    ('ldr', 0, 0), ('ldr', 1, 1), ('str', 0, 1),       # magic62
+    ('ldr', 0, 2), ('ldr', 1, 3), ('str', 0, 1),       # ack EOF (W1C)
+    ('bx',),
+], [0x20201004, 0x62, 0x40007008, 0x10001])
+acpu[0x40:0x40 + len(h62)] = h62
+
+h78 = build(0x20200280, [
+    ('ldr', 0, 0), ('ldr', 1, 1), ('str', 0, 1),       # magic78
+    ('ldr', 0, 2), ('movs', 1, 2), ('str', 0, 1),      # clear C3 ISR
+    ('ldr', 0, 3), ('ldr', 1, 4), ('str', 0, 1),       # C4 ITR = 1 (reply)
+    ('ldr', 0, 5), ('str', 0, 1),                      # C4 IER = 1
+    ('bx',),
+], [0x20201008, 0x78, 0x40002038, 0x4000204c, 1, 0x40002048])
+acpu[0x80:0x80 + len(h78)] = h78
+
+# HCPU: 先打开自己的 IRQ 78，按 ResetACPU/ReleaseACPU 的顺序写 RSTR2。
+# hold 之后、release 之前把 ACPU 的向量表写进 RAM6（SP、Reset、IRQ 62、
+# IRQ 78 四个入口），这样只有 release 时重新取向量，ACPU 才能跑到
+# 0x20200200 的代码。之后轮询就绪标志，再触发 EPIC EOF 和 mailbox C3。
+# ACPU 的 IRQ 78 handler 清掉 C3 后再用 C4 回一条，HCPU 的 IRQ 78 handler
+# 写 0x4e 并清 C4——两个方向都经过真实 NVIC，就不只是 ISRPENDING 了。
+hcpu = bytearray(0x1c0)
+struct.pack_into('<II', hcpu, 0, 0x20080000, 0x60000009)
+struct.pack_into('<I', hcpu, 4 * (16 + 78), 0x60000101)
+
+hbuild = build(0x60000008, [
+    ('ldr', 0, 0), ('ldr', 1, 1), ('str', 0, 1),       # enable HCPU IRQ 78
+    ('ldr', 0, 2), ('ldr', 1, 3), ('str', 0, 1),       # RSTR2 = hold
+    ('ldr', 0, 4), ('ldr', 1, 5), ('str', 0, 1),       # 0x20200000 = SP
+    ('ldr', 0, 6), ('ldr', 1, 7), ('str', 0, 1),       # 0x20200004 = Reset
+    ('ldr', 0, 8), ('ldr', 1, 9), ('str', 0, 1),       # IRQ 62 vector
+    ('ldr', 0, 10), ('ldr', 1, 11), ('str', 0, 1),     # IRQ 78 vector
+    ('ldr', 0, 12), ('movs', 1, 0), ('str', 0, 1),     # release
+    ('ldr', 0, 13),
+    ('ldrr', 2, 0), ('cmp0', 2), ('raw', 0xD0FC),      # wait for ready
+    ('ldr', 0, 14), ('ldr', 1, 15), ('str', 0, 1),     # EPIC SETTING = 1
+    ('ldr', 0, 16), ('ldr', 1, 17), ('str', 0, 1),     # AHB_MEM
+    ('ldr', 0, 18), ('movs', 1, 1), ('str', 0, 1),     # START -> EOF
+    ('ldr', 0, 19), ('ldr', 1, 20), ('str', 0, 1),     # mailbox C3 ITR
+    ('ldr', 0, 21), ('str', 0, 1),                     # mailbox C3 IER
+    ('b',),
+], [0xE000E108, 0x4000, 0x40000004, 0x80000000,
+    0x20200000, 0x20280000, 0x20200004, 0x20200201,
+    0x20200138, 0x20200241, 0x20200178, 0x20200281,
+    0x40000004, 0x20201000, 0x4000700c, 1,
+    0x400070dc, 0x20001000, 0x40007000, 0x40002034,
+    2, 0x40002030])
+hcpu[0x08:0x08 + len(hbuild)] = hbuild
+
+hirq = build(0x60000100, [
+    ('ldr', 0, 0), ('ldr', 1, 1), ('str', 0, 1),       # magic4e
+    ('ldr', 0, 2), ('movs', 1, 1), ('str', 0, 1),      # clear C4 ISR
+    ('bx',),
+], [0x2020100c, 0x4e, 0x40002050])
+hcpu[0x100:0x100 + len(hirq)] = hirq
+
+open(f'{out}/hcpu.bin', 'wb').write(hcpu)
+open(f'{out}/acpu.bin', 'wb').write(acpu)
+PY
+
+    sock=$(mktemp -u)
+    log=$(mktemp)
+    mon=$(mktemp)
+    timeout 30 "$BUILD/qemu-system-arm" -M sf32lb58x -accel tcg \
+        -display none -serial none -S \
+        -monitor unix:$sock,server=on,wait=off \
+        -device loader,file=$dir/hcpu.bin,addr=0x60000000 \
+        -device loader,file=$dir/acpu.bin,addr=0x20200200 \
+        > "$log" 2>&1 &
+    qpid=$!
+
+    for _ in $(seq 1 100); do
+        [ -S "$sock" ] && break
+        kill -0 "$qpid" 2>/dev/null || break
+        sleep 0.1
+    done
+
+    printf 'cont\n' | timeout 10 nc -U -q 1 "$sock" >/dev/null 2>&1
+    sleep 0.6
+    printf 'stop\nxp /1xw 0x20201000\nxp /1xw 0x20201004\nxp /1xw 0x20201008\nxp /1xw 0x2020100c\n' \
+        | timeout 10 nc -U -q 1 "$sock" > "$mon" 2>&1
+
+    kill "$qpid" 2>/dev/null
+    wait "$qpid" 2>/dev/null
+    rm -f "$sock"
+
+    if grep -q '20201000: 0x00000001' "$mon" && \
+       grep -q '20201004: 0x00000062' "$mon" && \
+       grep -q '20201008: 0x00000078' "$mon" && \
+       grep -q '2020100c: 0x0000004e' "$mon"; then
+        pass "ACPU 起跑，EPIC IRQ 62 和 mailbox 两个方向都经过真实 NVIC"
+    else
+        fail "ACPU 没有跑完整：期望 1、IRQ 62 的 0x62、IRQ 78 的 0x78、回执 0x4e"
+        sed 's/^/         /' "$mon" | tail -6
+        sed 's/^/         /' "$log" | tail -6
+    fi
+    rm -rf "$dir" "$log" "$mon"
 fi
 echo
 

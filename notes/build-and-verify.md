@@ -10,7 +10,7 @@
 | 文件 | 用途 |
 |---|---|
 | `build-sifli.sh` | 本地构建（configure 过就跳过，日常只跑 ninja） |
-| `verify-sifli.sh` | 一条命令跑完二十项检查，退出码可直接进 CI |
+| `verify-sifli.sh` | 一条命令跑完二十一项检查，退出码可直接进 CI |
 | `qtest-sifli.sh` | 单独验外设写路径，被 verify 的第 7 项调用 |
 | `qtest-touch.py` | `qtest-sifli.sh` 的第 [17] 项：触控链，要 qtest 和 QMP 交错 |
 | `peripherals.md` | 外设模型是怎么设计的、怎么加新的 |
@@ -748,15 +748,16 @@ git log -1 --format=%B | grep -E "^(Signed-off-by|Co-Authored-By)"
 PR #1 的验收对象是 `example/multimedia/lvgl/watch`（v8），它一次盖住字体、
 EZIP 调色板、EPIC 图层变换、LCDC 帧路径和触控。构建两块 52x 板：
 
-四系列的自动化现状、56x/57x/58x 的失败现场和设计取舍见
+四系列的自动化现状、失败现场和设计取舍见
 `notes/watch-regression-design.md`；本节仍是 52x 板的手工过程。
 
-2026-12-07 复测：52x/56x/57x 和 58x 单核构建都能到 `Trans-anim finish`。
-56x/57x/58x 各自补的模型缺口（56x 的 HPSYS IDR、AES bypass 拷贝、58x 的
-EXTDMA memcpy/IRQ、压缩层和每层 EZIP）记在 `notes/peripherals.md` §7.6、
-§9.2、§9.6、§9.9。58x 的默认双核固件等 ACPU 模型，设计见
-`notes/sf32lb58x-acpu-design.md`；ACPU 通过后加 `[19]`，四个固件路径用
-`SIFLI_WATCH52_FW` / `...56...` / `...57...` / `...58...` 覆盖。
+现状：52x/56x/57x 用原样固件、58x 用单核构建（板级配置临时改成
+`SINGLE_CORE`，已还原）都能到 `Trans-anim finish`。58x 默认双核固件要等
+ACPU；ACPU 已建模并有 qtest/verify 的模块检查（`notes/peripherals.md`
+§12.10），双核 watch 的端到端还没有跑。56x/57x/58x 各自补的模型缺口（56x 的
+HPSYS IDR、AES bypass 拷贝、58x 的 EXTDMA memcpy/IRQ、压缩层和每层 EZIP）
+记在 `notes/peripherals.md` §7.6、§9.2、§9.6、§9.9。ACPU 通过后加 `[19]`，
+四个固件路径用 `SIFLI_WATCH52_FW` / `...56...` / `...57...` / `...58...` 覆盖。
 
 ```bash
 cd ~/code/sifli-sdk && source ./export.sh
@@ -823,7 +824,7 @@ tick 固件，用 `SIFLI_TICK56_FW_HCLK=` / `SIFLI_TICK56_FW_REFCLK=` 覆盖；�
 
 | 脚本 | 段数 | 管什么 |
 |---|---|---|
-| `notes/qtest-sifli.sh` | 347 | 按人写的值敲寄存器，查模型**读写路径**。不需要 SDK，进 CI |
+| `notes/qtest-sifli.sh` | 367 | 按人写的值敲寄存器，查模型**读写路径**。不需要 SDK，进 CI |
 | `notes/realboard/run.sh` | 3 场景 | 真实板子固件，查 **HAL 自己算出来的寄存器**对不对。见 §2② |
 
 ```bash
@@ -833,15 +834,15 @@ bash notes/realboard/run.sh
 ```
 
 `qtest-sifli.sh` 按 machine 分组：`52x`（含跨系列的 EPIC 对比）、`56x`、`57x`、
-`58x`、`all`（默认）。单系列计数是 52x 201、56x 81、57x 32、58x 41；52x/56x
-那两份含跨系列对比的 8 项，`all` 里只跑一次，合计 347。参数不认识时退出码 2。
+`58x`、`all`（默认）。单系列计数是 52x 201、56x 81、57x 32、58x 61；52x/56x
+那两份含跨系列对比的 8 项，`all` 里只跑一次，合计 367。参数不认识时退出码 2。
 
 qtest 全套约 5 秒。QEMU 的 qtest 会话不认 `quit`：命令跑完后进程也不会退出。
 脚本按"发了几条命令就应收几条 `OK`"判断应答收齐，收齐后 SIGKILL（SIGTERM 在
 带 ezip-tool 的会话上要 25 秒才退）。`SIFLI_QTEST_TIMEOUT` /
 `SIFLI_QTEST_TOOL_TIMEOUT`（默认 1/30 秒）只是模型挂死时的兜底，不要改回 30/90 秒。
 
-二十项检查，全部通过退出码 0，可直接进 CI：
+二十一项检查，全部通过退出码 0，可直接进 CI：
 
 | # | 检查 | 性质 |
 |---|---|---|
@@ -854,6 +855,7 @@ qtest 全套约 5 秒。QEMU 的 qtest 会话不认 `quit`：命令跑完后进�
 | 7 | 外设写路径（qtest，按系列分组） | 结构性 |
 | 8 | 画面真的出去了（写显存 + screendump 解像素） | 结构性 |
 | 8b | 56x/58x 压缩图层（LAYER0_DECOMP）解出正确颜色 | 结构性 |
+| 8c | 58x ACPU 从 RAM6 起跑，EPIC 与 mailbox 中断进入它的 NVIC | 结构性 |
 | **9** | **真实板子固件跑到 `main()` 和 msh 提示符** | **真正的验收** |
 | **9b** | **n16r8 固件（代码在 MPI2 NOR）同样跑到 `main()` 和 msh** | **真正的验收** |
 | 10 | EZIP 例程四条解码与资产逐字节一致 | 结果正确性 |
@@ -891,6 +893,17 @@ ramless DPI 帧路径：PTC1 不报帧完成中断的话，固件的 `draw_core(
 的压缩帧：把 EXTDMA 打包出来的 RGB444 行直接写进内存，打开 `LAYER0_DECOMP`，
 截图确认解包器还原出七个已知颜色。打包器和解包器必须互为逆运算，任何一边
 改了布局，这一项就挂；手表固件里那条完整路径等 `[19]` 进来再端到端盖一遍。
+
+**第 8c 项补的是"第二颗核真的存在且能跑"。** qtest 里的 `[19f]`/`[19g]` 只碰
+RAM6-9 和 mailbox 寄存器，证明不了 machine 建了 ACPU、释放路径接上了、核会从
+`0x20200000` 取向量、EPIC 和 mailbox 的中断分叉进了它的 NVIC。8c 让 HCPU 先
+置位 `RSTR2.ACPU`，在 hold 和 release 之间把 ACPU 的向量表写进 RAM6 起点
+（模拟 bootloader 重启后拷镜像），再清 0；这样只有 release 时重新取向量，
+ACPU 才能跑起来。等它的就绪标志后触发 EPIC EOF 和 mailbox C3；ACPU 打开
+IRQ 62/78，两个 handler 各写一个魔数，IRQ 78 的 handler 再用 C4 回一条，
+HCPU 自己的 IRQ 78 handler 写回执。四个字都对才算过；mailbox 两个方向都经过
+真实 NVIC，不只看 `ICSR.ISRPENDING`。两颗核都用 `-device loader` 直接装入，
+不依赖 bootloader；这条路径用 `-accel tcg`，CPU 要真的执行指令。
 
 **第 14 项补的是 qtest 够不着的最后一跳。** 触控链的后半截是 GPIO1 的输出线 →
 NVIC 第 84 号线 → CPU 取异常。第 7 项里跑的 `qtest-touch.py` 用的是 `-accel qtest`

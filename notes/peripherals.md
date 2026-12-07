@@ -1742,6 +1742,35 @@ msh />
 一个真实硬件上不会做的判断，然后走进死循环或错误分支。所以薄模型的重点
 从来不是"存得住写入的值"，而是**让固件读到它会做的那个判断所需的终态**。
 
+### 12.10 58x 双核：ACPU、MAILBOX1 与中断分叉
+
+58x 板级默认把 EPIC render list 交给第二颗 M33（ACPU）。模型里的 ACPU 是
+另一个 `TYPE_ARMV7M`，和 HCPU 共享 sysmem：
+
+- RAM6-9 在 `0x20200000`，512 KB，单独一块 RAM。ACPU 的向量表在起点，镜像
+  由 bootloader 从 flash `0x18F60000` 拷入；测试里用 `-device loader` 直接放。
+- `init-svtor=init-nsvtor=0x20200000`，`start-powered-off=on`：复位后停在
+  halted，等 RSTR2 释放。
+- `HPSYS_RCC.RSTR2.ACPU`（bit31）是 hold/release：写 1 保持复位，写 0 从
+  向量表重新起跑。regbank 的写通知把 `cpu_reset()` 和 halted 变更投到 ACPU
+  自己的线程（MTTCG 下 HCPU 在写这个 MMIO，不能直接改另一颗核的状态）。
+- 每个 ARMv7M 只能把内存放进自己的 container，所以 ACPU 的 `memory` 属性
+  接的是 sysmem 的 alias，不是 sysmem 本身；否则 QEMU 断言 subregion 已有
+  container。ACPU 也要自己的 DWT，HAL 的延时循环才转。
+- machine 的 `default_cpus`/`max_cpus` 都是 2：TCG 的 per-CPU context 表按
+  `smp.max_cpus` 分配，只写 `max_cpus` 不够，第二颗核起线程时直接断言。
+- MAILBOX1 在 `0x40002000`，4 通道 × 6 寄存器（IER/ITR/ICR/ISR/MISR/EXR，
+  步进 0x18）。C3 是 HCPU→ACPU、C4 是 ACPU→HCPU，各有一条输出接接收核的
+  IRQ 78。ITR 置 ISR、ICR 清 ISR、MISR=ISR&IER；ISR 硬件维护。
+- EPIC 的 EOF 中断分叉出第二个输出，接 ACPU 的 IRQ 62；ACPU 等的是它自己
+  提交的 render list。
+
+验收分三层：qtest `[19f]` 查 RAM6-9 窗口、`[19g]` 查 mailbox 方向和掩码；
+verify `[8c]` 用 TCG 让 HCPU 释放 ACPU，ACPU 起跑后由 EPIC 的 IRQ 62 和
+mailbox 的 C3→IRQ 78 各写一个魔数，再用 C4 回执到 HCPU 的 IRQ 78；双核
+watch 的端到端还没有跑。设计细节和未决问题见
+`notes/sf32lb58x-acpu-design.md`。
+
 ---
 
 ## 13. 排查

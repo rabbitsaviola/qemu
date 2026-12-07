@@ -522,6 +522,7 @@ static void epic_update_irq(SifliEpicState *s)
                  (s->reg[g->eof_irq / 4] & EPIC_EOF_IRQ_STATUS);
 
     qemu_set_irq(s->irq, armed);
+    qemu_set_irq(s->irq_acpu, armed);
 }
 
 static void epic_finish(SifliEpicState *s)
@@ -1635,6 +1636,7 @@ static void sifli_epic_reset(DeviceState *dev)
 
     memset(s->reg, 0, sizeof(s->reg));
     qemu_set_irq(s->irq, 0);
+    qemu_set_irq(s->irq_acpu, 0);
 }
 
 static void sifli_epic_init(Object *obj)
@@ -1648,6 +1650,7 @@ static void sifli_epic_init(Object *obj)
     s->variant_name = g_strdup("52x");
 
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq_acpu);
 
     memory_region_init_io(&s->mmio, obj, &sifli_epic_ops, s,
                           TYPE_SIFLI_EPIC, SIFLI_EPIC_MMIO_SIZE);

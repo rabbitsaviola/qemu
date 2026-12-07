@@ -428,6 +428,11 @@ struct SifliEpicState {
 
     MemoryRegion mmio;
     qemu_irq irq;
+    /*
+     * 58x raises the same end-of-frame to the ACPU, which waits on the
+     * render list it submitted. Other series leave this output unconnected.
+     */
+    qemu_irq irq_acpu;
 
     uint32_t reg[SIFLI_EPIC_NUM_REGS];
 
