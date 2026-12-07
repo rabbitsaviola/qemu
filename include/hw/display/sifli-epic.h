@@ -244,6 +244,11 @@ enum {
 #define EPIC_L_CFG56_FILTER_EN      BIT(14)
 /* In MISC_CFG rather than CFG, as on 52x. */
 #define EPIC_L_CFG56_MIRROR         BIT(2)
+/*
+ * 58x has no COENG_CFG: a layer fed by EZIP says so in its own CFG and picks
+ * the decoder with MISC_CFG.EZIP_SEL (bf0_hal_epic.c:1593-1604).
+ */
+#define EPIC_L_CFG56_EZIP_EN        BIT(31)
 
 /*
  * 57x rearranges the same CFG word again: it keeps the 52x four-bit FORMAT
@@ -302,8 +307,9 @@ enum {
  * COENG_CFG: which layer's input comes from a co-engine rather than from its
  * SRC register. EZIP_CH_SEL is the layer's channel, which the HAL's
  * LayerIdx2CH() numbers VL=0, L0=1 (bf0_hal_epic.c:1445) -- not the layer
- * index. EPIC_COENG_CFG_EZIP_EN exists on 52x, so the HAL takes this path
- * rather than the per-layer CFG.EZIP_EN one.
+ * index. 52x, 56x and 57x have this register, so their HAL takes this path
+ * rather than the per-layer CFG.EZIP_EN one; 58x dropped it and uses the
+ * per-layer bit instead (see EPIC_L_CFG56_EZIP_EN).
  */
 #define EPIC_COENG_CFG_EZIP_EN          BIT(0)
 #define EPIC_COENG_CFG_EZIP_CH_SEL_Pos  1

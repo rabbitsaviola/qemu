@@ -1281,8 +1281,8 @@ static void epic_draw_layer(SifliEpicState *s, const EpicLayer *l,
     uint32_t br = s->reg[l->br_off / 4];
     /* SRC may be an SBUS alias; the machine maps it onto the same memory. */
     uint32_t src = s->reg[l->src_off / 4];
-    uint32_t coeng = glob->coeng_cfg ? s->reg[glob->coeng_cfg / 4] : 0;
     EpicLayerCfg lc;
+    bool ezip_fed;
     unsigned lx0 = tl & g->coord_msk;
     unsigned ly0 = (tl & (g->coord_msk << 16)) >> EPIC_CANVAS_Y_Pos;
     unsigned lx1 = br & g->coord_msk;
@@ -1299,12 +1299,21 @@ static void epic_draw_layer(SifliEpicState *s, const EpicLayer *l,
     }
 
     /*
-     * One layer at a time takes its input from the co-engine, whichever one
-     * COENG_CFG.EZIP_CH_SEL names; the rest keep reading SRC.
+     * One layer at a time takes its input from the EZIP decoder; the rest
+     * keep reading SRC. 52x/56x/57x name that channel in COENG_CFG, 58x
+     * dropped the register and has each layer ask for the decoder in its
+     * own CFG.
      */
-    if ((coeng & EPIC_COENG_CFG_EZIP_EN) &&
-        ((coeng & EPIC_COENG_CFG_EZIP_CH_SEL_Msk) >>
-         EPIC_COENG_CFG_EZIP_CH_SEL_Pos) == l->channel) {
+    if (glob->coeng_cfg) {
+        uint32_t coeng = s->reg[glob->coeng_cfg / 4];
+
+        ezip_fed = (coeng & EPIC_COENG_CFG_EZIP_EN) &&
+                   ((coeng & EPIC_COENG_CFG_EZIP_CH_SEL_Msk) >>
+                    EPIC_COENG_CFG_EZIP_CH_SEL_Pos) == l->channel;
+    } else {
+        ezip_fed = (cfg & EPIC_L_CFG56_EZIP_EN) != 0;
+    }
+    if (ezip_fed) {
         if (l->transformable && epic_vl_transform_active(s, l)) {
             EpicVlTransform t;
 

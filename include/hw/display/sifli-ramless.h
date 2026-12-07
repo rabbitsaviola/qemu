@@ -18,6 +18,12 @@
  *   - A stop magic written to PTC.MEM3 is completed with the done flag, so
  *     DPI_HW_FSM_STOP() gets past WAIT_EXECUTE_CODE_DONE().
  *
+ * EXTDMA is also the plain memory-to-memory engine the SDK uses to copy each
+ * LVGL flush into the framebuffer (drv_lcd_fb.c), and on QSPI-panel boards
+ * that is its only role. A transfer therefore has to move the pixels and
+ * report TCIF through EXTDMA_IRQn as well; the two interrupt lines are
+ * separate.
+ *
  * The PTC program lives in guest SRAM. Its table address is the CM0AR of the
  * DMA channel the HAL allocated for the loader (it is not a fixed channel
  * number; see sifli_ramless_ptc_base()): DPI_HW_FSM_START() leaves it there
@@ -49,7 +55,8 @@ struct SifliRamlessState {
 
     MemoryRegion ptc_mmio;
     MemoryRegion extdma_mmio;
-    qemu_irq irq;
+    qemu_irq irq;          /**< PTC1 interrupt. */
+    qemu_irq extdma_irq;   /**< EXTDMA transfer-complete interrupt. */
 
     uint32_t ptc[64];
     uint32_t extdma[16];

@@ -68,6 +68,9 @@
 #define LCDC_SETTING_EOF_MASK   BIT(0)
 #define LCDC_SETTING_DPIL_MASK  BIT(2)
 
+/* LAYER0_DECOMP */
+#define LCDC_LAYER0_DECOMP_EN   BIT(0)
+
 /* DPI_CTRL */
 #define LCDC_DPI_EN             BIT(0)
 
@@ -332,14 +335,55 @@ static uint16_t sifli_lcdc_to_rgb565(const uint8_t *p, unsigned format)
     return p[0] | (p[1] << 8);
 }
 
+/*
+ * Decompress one pixel of the EXTDMA's lossy layer buffer: four RGB444
+ * pixels to six bytes, little-endian. See the packer in
+ * hw/display/sifli-ramless.c; the two have to agree, and they are the only
+ * readers or writers of this format.
+ */
+static uint16_t sifli_lcdc_cmpr_pixel(const uint8_t *line, unsigned i)
+{
+    const uint8_t *group = line + (i / 4) * 6;
+    uint64_t v = 0;
+    unsigned c, b;
+
+    for (b = 0; b < 6; b++) {
+        v |= (uint64_t)group[b] << (8 * b);
+    }
+    c = (v >> (12 * (i % 4))) & 0xfff;
+
+    return ((((c >> 8) & 0xf) * 2 + ((c >> 11) & 1)) << 11) |
+           ((((c >> 4) & 0xf) * 4 + ((c >> 6) & 3)) << 5) |
+           (((c & 0xf) * 2) + ((c >> 3) & 1));
+}
+
 static void sifli_lcdc_blit(SifliLcdcState *s, uint32_t src, unsigned format,
                             unsigned x0, unsigned y0, unsigned x1, unsigned y1,
-                            uint32_t stride)
+                            uint32_t stride, bool decomp)
 {
     unsigned bpp = (format == LCDC_FORMAT_RGB888) ? 3 : 2;
     unsigned dw = x1 - x0 + 1;
-    unsigned row_bytes = dw * bpp;
-    uint8_t *row = g_malloc(row_bytes);
+    unsigned row_bytes = decomp ? stride : dw * bpp;
+
+    /*
+     * The packed line holds stride / 6 groups of four pixels. The HAL sizes
+     * the rectangle from the uncompressed width, which can exceed that by a
+     * few columns when the group count rounds down (450 px packs into 448),
+     * so stop at the line's capacity instead of reading into the next row's
+     * bytes past the end of this one.
+     */
+    if (decomp) {
+        unsigned groups = stride / 6;
+
+        if (!groups) {
+            return;
+        }
+        x1 = MIN(x1, x0 + groups * 4 - 1);
+        if (x1 < x0) {
+            return;
+        }
+    }
+    uint8_t *row = g_malloc(MAX(row_bytes, 1));
     unsigned x, y;
 
     for (y = y0; y <= y1; y++) {
@@ -360,7 +404,8 @@ static void sifli_lcdc_blit(SifliLcdcState *s, uint32_t src, unsigned format,
 
         for (x = x0; x <= x1 && x < s->fb_width; x++) {
             s->fb[y * s->fb_width + x] =
-                sifli_lcdc_to_rgb565(row + (x - x0) * bpp, format);
+                decomp ? sifli_lcdc_cmpr_pixel(row, x - x0) :
+                         sifli_lcdc_to_rgb565(row + (x - x0) * bpp, format);
         }
     }
 
@@ -590,7 +635,9 @@ static void sifli_lcdc_send_frame(SifliLcdcState *s)
     }
 
     if (s->fb) {
-        sifli_lcdc_blit(s, src, format, x0, y0, x1, y1, stride);
+        sifli_lcdc_blit(s, src, format, x0, y0, x1, y1, stride,
+                        s->has_decomp &&
+                        (s->regs[LCDC_LAYER0_DECOMP] & LCDC_LAYER0_DECOMP_EN));
     }
 
 done:
@@ -802,7 +849,9 @@ void sifli_lcdc_render_layer(SifliLcdcState *s, uint32_t src)
      * one, whose packed buffer would be stretched over the whole panel.
      */
     sifli_lcdc_blit(s, src, format, 0, 0,
-                    s->fb_width - 1, s->fb_height - 1, stride);
+                    s->fb_width - 1, s->fb_height - 1, stride,
+                    s->has_decomp &&
+                    (s->regs[LCDC_LAYER0_DECOMP] & LCDC_LAYER0_DECOMP_EN));
     sifli_lcdc_gfx_update(s);
 }
 
@@ -882,6 +931,10 @@ static void sifli_lcdc_realize(DeviceState *dev, Error **errp)
                    "or 58x", TYPE_SIFLI_LCDC, s->variant_name);
         return;
     }
+
+    /* Only the series with an EXTDMA can be handed a compressed layer. */
+    s->has_decomp = !strcmp(s->variant_name, "56x") ||
+                    !strcmp(s->variant_name, "58x");
 
     /*
      * The console comes up empty and is sized by the panel when it arrives:

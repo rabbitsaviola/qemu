@@ -619,6 +619,8 @@ static void sifli_sf32lb56x_init(MachineState *machine)
         DeviceState *lcdc = qdev_new(TYPE_SIFLI_LCDC);
         DeviceState *ramless;
 
+        /* Names the DECOMP block this series has; the register map is 52x's. */
+        qdev_prop_set_string(lcdc, "variant", "56x");
         object_property_add_child(OBJECT(machine), "lcdc", OBJECT(lcdc));
         sysbus_realize_and_unref(SYS_BUS_DEVICE(lcdc), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(lcdc), 0, SF32LB56X_LCDC1_BASE);
@@ -638,6 +640,8 @@ static void sifli_sf32lb56x_init(MachineState *machine)
         sysbus_mmio_map(SYS_BUS_DEVICE(ramless), 1, SF32LB56X_EXTDMA_BASE);
         sysbus_connect_irq(SYS_BUS_DEVICE(ramless), 0,
                            qdev_get_gpio_in(armv7m, SF32LB56X_IRQ_PTC1));
+        sysbus_connect_irq(SYS_BUS_DEVICE(ramless), 1,
+                           qdev_get_gpio_in(armv7m, SF32LB56X_IRQ_EXTDMA));
 
         sifli_lcdc_set_size(SIFLI_LCDC(lcdc), 1024, 600);
     }

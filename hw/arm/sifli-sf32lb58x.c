@@ -705,6 +705,8 @@ static void sifli_sf32lb58x_init(MachineState *machine)
         sysbus_mmio_map(SYS_BUS_DEVICE(ramless), 1, SF32LB58X_EXTDMA_BASE);
         sysbus_connect_irq(SYS_BUS_DEVICE(ramless), 0,
                            qdev_get_gpio_in(armv7m, SF32LB58X_IRQ_PTC1));
+        sysbus_connect_irq(SYS_BUS_DEVICE(ramless), 1,
+                           qdev_get_gpio_in(armv7m, SF32LB58X_IRQ_EXTDMA));
 
         sifli_lcdc_set_size(SIFLI_LCDC(lcdc), 1024, 600);
     }

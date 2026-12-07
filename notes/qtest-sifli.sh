@@ -145,6 +145,21 @@ check() {
     fi
 }
 
+# check 的按位版：want 是掩码，expected 是掩码下的期望值。NVIC 的 ICSR 里
+# 还夹着 VECTPENDING 等字段，整体比较会被它们带偏。
+check_mask() {
+    i=$((i + 1))
+    local mask=$1 want=$2 what=$3 got
+    got=$(echo "$vals" | sed -n "${i}p" | sed 's/^OK //')
+    if [ -n "$got" ] && [ $((got & mask)) -eq $((want)) ]; then
+        printf '  [PASS] %-40s = %s\n' "$what" "$got"
+    else
+        printf '  [FAIL] %-40s 期望掩码 %s 下为 %s，实际 %s\n' \
+            "$what" "$mask" "$want" "${got:-<无>}"
+        FAILED=$((FAILED + 1))
+    fi
+}
+
 # check 的容差版，给定时器用：读 CVR 的时刻和拍边界不一定对齐，窗口里少
 # 一拍或多一拍都正常（窗口越短越明显）。want 是期望拍数，tol 是允许的偏差。
 check_near() {
@@ -1690,6 +1705,123 @@ check 0x0     "写 1 清后 IRQ 读回 0"
 check 0x50001 "DPIL 掩码关闭：RAW 仍置，STAT 不置"
 check 0x1     "DPI_CTRL 读回 DPI_EN"
 
+echo "[19b] 56x EXTDMA：压缩拷贝、普通拷贝与中断"
+# 两行、每行 8 像素（2 组、12 字节）。CMPRNDTR 按压缩后的 32 位字计：
+# 两行共 24 字节 = 6 字。行数算多了就会踩到目的区后 24 字节处的哨兵，所以
+# 哨兵必须还在。像素选的都是 RGB444 量化前后的原值（F800/07E0/001F/FFFF
+# 等），期望的字不依赖量化误差。
+#
+# 第一行 F800/07E0/001F/FFFF,0000/1234/5678/9ABC
+# 第二行 FFE0/F81F/07FF/0000,FFFF/0000/0000/0000
+out=$(printf '%s\n' \
+    'readl 0xE000ED04' \
+    'writel 0x20000000 0x07e0f800' \
+    'writel 0x20000004 0xffff001f' \
+    'writel 0x20000008 0x12340000' \
+    'writel 0x2000000c 0x9abc5678' \
+    'writel 0x20000010 0xf81fffe0' \
+    'writel 0x20000014 0x000007ff' \
+    'writel 0x20000018 0x0000ffff' \
+    'writel 0x2000001c 0x00000000' \
+    'writel 0x20001018 0xdeadbeef' \
+    'writel 0x40017010 0x20000000' \
+    'writel 0x40017014 0x20001000' \
+    'writel 0x40017020 0x00000001' \
+    'writel 0x40017024 0x00020008' \
+    'writel 0x40017028 0x00000006' \
+    'writel 0x40017008 0x00000003' \
+    'readl 0x20001000' \
+    'readl 0x20001004' \
+    'readl 0x20001008' \
+    'readl 0x2000100c' \
+    'readl 0x20001010' \
+    'readl 0x20001014' \
+    'readl 0x20001018' \
+    'readl 0x40017000' \
+    'readl 0x4001700c' \
+    'readl 0xE000ED04' \
+    'writel 0x40017004 0x00000003' \
+    'readl 0x40017000' \
+  | qtest_run "$QTEST_TIMEOUT" sf32lb56x -display none -serial none \
+        -accel qtest)
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check_mask 0x400000 0x0 "拷贝前 NVIC 没有挂起中断"
+check 0x0f0f0f00 "压缩拷贝：第 1 行第 1 组 RGB444"
+check 0xa000fff0 "压缩拷贝：第 1 行第 2 组 RGB444"
+check 0x95e5cc14 "压缩拷贝：第 1 行第 3 组 RGB444"
+check 0x0fff0fff0 "压缩拷贝：第 2 行第 1 组 RGB444"
+check 0x0fff0000 "压缩拷贝：第 2 行第 2 组 RGB444"
+check 0x0 "压缩拷贝：第 2 行第 3 组 RGB444"
+check 0xdeadbeef "按 CMPRNDTR 的 6 字只写两行，不越界"
+check 0x3 "ISR 置 GIF|TCIF"
+check 0x0 "CNDTR 落 0"
+check_mask 0x400000 0x400000 "EXTDMA 中断线到 NVIC"
+check 0x0 "IFCR 清掉 TCIF"
+
+# 普通 memcpy 路径：CMPREN=0，HAL 的 32 位项宽是 SRCSIZE/DSTSIZE=2，
+# CNDTR 计 8 项 → 32 字节。这条是 DPI 行缓冲填充走的路，数据必须真的搬。
+out=$(printf '%s\n' \
+    'writel 0x20002000 0x11223344' \
+    'writel 0x20002004 0x55667788' \
+    'writel 0x20002008 0x99aabbcc' \
+    'writel 0x2000200c 0xddeeff00' \
+    'writel 0x20002010 0x0a0b0c0d' \
+    'writel 0x20002014 0x01020304' \
+    'writel 0x20002018 0xdeadc0de' \
+    'writel 0x2000201c 0xcafebabe' \
+    'writel 0x20003000 0x00000000' \
+    'writel 0x40017010 0x20002000' \
+    'writel 0x40017014 0x20003000' \
+    'writel 0x40017020 0x00000000' \
+    'writel 0x4001700c 0x00000008' \
+    'writel 0x40017008 0x00000a03' \
+    'readl 0x20003000' \
+    'readl 0x20003004' \
+    'readl 0x20003008' \
+    'readl 0x2000300c' \
+    'readl 0x20003010' \
+    'readl 0x20003014' \
+    'readl 0x20003018' \
+    'readl 0x2000301c' \
+    'readl 0x40017000' \
+    'readl 0x4001700c' \
+  | qtest_run "$QTEST_TIMEOUT" sf32lb56x -display none -serial none \
+        -accel qtest)
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check 0x11223344 "普通拷贝：第 1 字"
+check 0x55667788 "普通拷贝：第 2 字"
+check 0x99aabbcc "普通拷贝：第 3 字"
+check 0xddeeff00 "普通拷贝：第 4 字"
+check 0x0a0b0c0d "普通拷贝：第 5 字"
+check 0x01020304 "普通拷贝：第 6 字"
+check 0xdeadc0de "普通拷贝：第 7 字"
+check 0xcafebabe "普通拷贝：第 8 字"
+check 0x3 "普通拷贝 ISR 置 GIF|TCIF"
+check 0x0 "普通拷贝 CNDTR 落 0"
+
+# RGB888 源没有建模：要拒绝（TEIF），不能把字节当 RGB565 画。
+out=$(printf '%s\n' \
+    'writel 0x20000000 0x07e0f800' \
+    'writel 0x20000004 0xffff001f' \
+    'writel 0x20001000 0xdeadbeef' \
+    'writel 0x40017010 0x20000000' \
+    'writel 0x40017014 0x20001000' \
+    'writel 0x40017020 0x00000011' \
+    'writel 0x40017024 0x00020008' \
+    'writel 0x40017028 0x00000003' \
+    'writel 0x40017008 0x00000003' \
+    'readl 0x20001000' \
+    'readl 0x40017000' \
+  | qtest_run "$QTEST_TIMEOUT" sf32lb56x -display none -serial none \
+        -accel qtest)
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check 0xdeadbeef "未实现的压缩源格式不动目的内存"
+check 0x9 "未实现的压缩源格式报 GIF|TEIF"
+
+echo
 }
 
 qtest_52x_ext() {
@@ -2450,6 +2582,68 @@ vals=$(echo "$out" | grep '^OK 0x')
 i=0
 check 0x50005 "DPI_EN 发帧：EOF_STAT|DPIL_STAT 及两个 RAW"
 check 0x0     "清掉 EOF|DPIL 后 IRQ 归零"
+
+echo
+echo "[18b] 58x EPIC：每层 CFG.EZIP_EN 选择 EZIP 输入"
+# 58x 没有 COENG_CFG，图层在自己 CFG 的 bit31 声明输入来自 EZIP。这里没有
+# 解好的 EZIP 帧，所以置位后这一层必须被**跳过**，画出蓝底；回归成读 SRC
+# 的话就会画出 SRC 里的红像素。手表 58x 的图标/文字变噪声就是模型把压缩流
+# 当 SRC 像素读了，这条检查钉住那个分支。
+out=$(printf '%s\n' \
+    'writel 0x20002000 0xf800f800' \
+    'writel 0x40007010 0x00000000' \
+    'writel 0x40007014 0x00000001' \
+    'writel 0x40007018 0x000000ff' \
+    'writel 0x400070d8 0x00000000' \
+    'writel 0x400070dc 0x20001000' \
+    'writel 0x400070e0 0x00000000' \
+    'writel 0x40007050 0x20020000' \
+    'writel 0x40007054 0x00000000' \
+    'writel 0x40007058 0x00000001' \
+    'writel 0x40007060 0x20002000' \
+    'writel 0x40007000 0x00000001' \
+    'read 0x20001000 0x4' \
+    'writel 0x40007050 0xa0020000' \
+    'writel 0x40007000 0x00000001' \
+    'read 0x20001000 0x4' \
+  | qtest_run "$QTEST_TIMEOUT" sf32lb58x -display none -serial none \
+        -accel qtest)
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check 0x00f800f8 "未置 EZIP_EN：从 SRC 画红像素"
+check 0x1f001f00 "置 EZIP_EN 且无帧：跳过该层，留蓝底"
+
+echo
+echo "[19e] 58x EXTDMA：压缩拷贝与中断（58x 的 machine 接线）"
+# 和 56x 的 [19b] 同一个设备，这里钉 58x 的映射（0x40017000）和中断线
+# （IRQ 77 接进 NVIC），因为 58x 手表的整帧 flush 走这条压缩路径。
+out=$(printf '%s\n' \
+    'readl 0xE000ED04' \
+    'writel 0x20000000 0x07e0f800' \
+    'writel 0x20000004 0xffff001f' \
+    'writel 0x20000008 0x12340000' \
+    'writel 0x2000000c 0x9abc5678' \
+    'writel 0x40017010 0x20000000' \
+    'writel 0x40017014 0x20001000' \
+    'writel 0x40017020 0x00000001' \
+    'writel 0x40017024 0x00020008' \
+    'writel 0x40017028 0x00000003' \
+    'writel 0x40017008 0x00000003' \
+    'readl 0x20001000' \
+    'readl 0x20001004' \
+    'readl 0x20001008' \
+    'readl 0x40017000' \
+    'readl 0xE000ED04' \
+  | qtest_run "$QTEST_TIMEOUT" sf32lb58x -display none -serial none \
+        -accel qtest)
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check_mask 0x400000 0x0 "58x 拷贝前 NVIC 没有挂起中断"
+check 0x0f0f0f00 "58x 压缩拷贝：第 1 组 RGB444"
+check 0xa000fff0 "58x 压缩拷贝：第 2 组 RGB444"
+check 0x95e5cc14 "58x 压缩拷贝：第 3 组 RGB444"
+check 0x3 "58x ISR 置 GIF|TCIF"
+check_mask 0x400000 0x400000 "58x EXTDMA 中断线到 NVIC"
 }
 
 case "$SERIES" in

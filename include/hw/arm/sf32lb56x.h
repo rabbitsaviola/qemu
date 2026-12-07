@@ -366,6 +366,7 @@ extern const unsigned sf32lb56x_num_i2cs;
 #define SF32LB56X_IRQ_EPIC          62
 #define SF32LB56X_IRQ_LCDC1         63
 #define SF32LB56X_IRQ_PTC1          68
+#define SF32LB56X_IRQ_EXTDMA        77
 #define SF32LB56X_IRQ_GPTIM1        70
 #define SF32LB56X_IRQ_BTIM1         72
 #define SF32LB56X_IRQ_USART2        74

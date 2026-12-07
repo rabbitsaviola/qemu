@@ -715,6 +715,156 @@ PY
 fi
 echo
 
+echo "[8b] 56x/58x 压缩图层：EXTDMA 打包的 RGB444 行由 LCDC 解压"
+# 两个系列都有 LAYER0_DECOMP；58x 手表的整帧 flush 走这条路，56x 的 machine
+# 也必须把 LCDC variant 设成 "56x"，否则解压块不存在（has_decomp 为假）。
+# 这里把 EXTDMA 的产物直接写进内存，钉解压这一半：打包器与解包器互为逆运算，
+# 任何一边改错，采样点都会变成别的颜色。像素都选 RGB444 量化前后相同的值。
+#
+# 一行 8 像素 = 2 组 = 12 字节，压缩步进写进 LAYER0_CONFIG.WIDTH。
+if [ ! -x "$BUILD/qemu-system-arm" ]; then
+    skip "二进制不存在"
+elif ! command -v nc >/dev/null 2>&1 || ! nc -h 2>&1 | grep -q -- '-U'; then
+    skip "没有支持 -U 的 nc，发不了 screendump 给 monitor"
+elif ! command -v python3 >/dev/null 2>&1; then
+    skip "没有 python3，解不了 PPM"
+else
+    decomp_check() {
+        local mach=$1 fifo sock log ppm qpid bad
+
+        fifo=$(mktemp -u)
+        sock=$(mktemp -u)
+        log=$(mktemp)
+        ppm=$(mktemp -u).ppm
+        mkfifo "$fifo"
+
+        exec 3<>"$fifo"
+        timeout 60 "$BUILD/qemu-system-arm" -M "$mach" \
+            -display none -serial none -S \
+            -qtest stdio -monitor unix:$sock,server=on,wait=off \
+            < "$fifo" > "$log" 2>&1 &
+        qpid=$!
+
+        for _ in $(seq 1 100); do
+            [ -S "$sock" ] && break
+            kill -0 "$qpid" 2>/dev/null || break
+            sleep 0.1
+        done
+
+        # 压缩流按 RGB565 源 F800/07E0/001F/FFFF、FFE0/F81F/07FF/0000 打出来，
+        # 即三个字 0x0f0f0f00 / 0xfff0fff0 / 0x0000fff0（见 qtest [19b] 的打包）。
+        printf '%s\n' \
+            'writel 0x20000000 0x0f0f0f00' \
+            'writel 0x20000004 0xfff0fff0' \
+            'writel 0x20000008 0x0000fff0' \
+            'writel 0x40008080 0x00000400' \
+            'writel 0x4000800c 0x00000001' \
+            'writel 0x4000801c 0x10018000' \
+            'writel 0x40008020 0x0014000a' \
+            'writel 0x40008024 0x00140011' \
+            'writel 0x4000802c 0x20000000' \
+            'writel 0x40008034 0x00000001' \
+            'writel 0x40008000 0x00000001' \
+            'readl 0x40008008' >&3
+        for _ in $(seq 1 100); do
+            [ "$(grep -c '^OK 0x10001' "$log" 2>/dev/null)" -ge 1 ] && break
+            kill -0 "$qpid" 2>/dev/null || break
+            sleep 0.1
+        done
+
+        printf 'screendump %s\n' "$ppm" \
+            | timeout 10 nc -U -q 1 "$sock" >/dev/null 2>&1
+        for _ in $(seq 1 50); do
+            [ -s "$ppm" ] && break
+            sleep 0.1
+        done
+
+        kill "$qpid" 2>/dev/null
+        wait "$qpid" 2>/dev/null
+        exec 3>&-
+        rm -f "$fifo" "$sock"
+
+        if [ ! -s "$ppm" ]; then
+            fail "$mach：screendump 没产出文件"
+            sed 's/^/         /' "$log" | tail -6
+        else
+            bad=$(python3 - "$ppm" <<'PYEOF' 2>&1
+import sys
+
+raw = open(sys.argv[1], 'rb').read()
+if raw[:2] != b'P6':
+    print('不是 P6 PPM（头是 %r）' % raw[:2])
+    sys.exit(0)
+
+i, tok = 2, []
+while len(tok) < 3:
+    while raw[i:i + 1] and raw[i:i + 1].isspace():
+        i += 1
+    if raw[i:i + 1] == b'#':
+        while raw[i:i + 1] and raw[i:i + 1] != b'\n':
+            i += 1
+        continue
+    j = i
+    while raw[j:j + 1] and not raw[j:j + 1].isspace():
+        j += 1
+    if j == i:
+        print('PPM 头解析失败')
+        sys.exit(0)
+    tok.append(int(raw[i:j]))
+    i = j
+i += 1
+w, h = tok[0], tok[1]
+
+tight, aligned = w * 3, (w * 3 + 3) & ~3
+if len(raw) - i == tight * h:
+    pitch = tight
+elif len(raw) - i == aligned * h:
+    pitch = aligned
+else:
+    print('数据长度 %d 既不是 %d 也不是 %d' % (len(raw) - i, tight * h, aligned * h))
+    sys.exit(0)
+
+def px(x, y):
+    o = i + y * pitch + x * 3
+    return tuple(raw[o:o + 3])
+
+want = {
+    (10, 20): (255, 0, 0),      # F800
+    (11, 20): (0, 255, 0),      # 07E0
+    (12, 20): (0, 0, 255),      # 001F
+    (13, 20): (255, 255, 255),  # FFFF
+    (14, 20): (255, 255, 0),    # FFE0
+    (15, 20): (255, 0, 255),    # F81F
+    (16, 20): (0, 255, 255),    # 07FF
+    (17, 20): (0, 0, 0),        # 0000
+    (18, 20): (0, 0, 0),        # 矩形外
+    (10, 21): (0, 0, 0),        # 下一行没画
+}
+if (w, h) != (1024, 600):
+    print('尺寸是 %dx%d，期望 1024x600（machine 设的）' % (w, h))
+else:
+    for (x, y), exp in want.items():
+        if px(x, y) != exp:
+            print('(%d,%d) 是 %s，期望 %s' % (x, y, px(x, y), exp))
+            break
+PYEOF
+)
+            rm -f "$ppm"
+            if [ -z "$bad" ]; then
+                pass "$mach：压缩行解压出 7 个采样色，矩形外与下一行仍是黑"
+            else
+                fail "$mach：截图像素不对：$bad"
+                sed 's/^/         /' "$log" | tail -6
+            fi
+        fi
+        rm -f "$log"
+    }
+
+    decomp_check sf32lb56x
+    decomp_check sf32lb58x
+fi
+echo
+
 # ------------------------------------------------------- 9. 真实板子固件
 # 这一项才是真正的验收。
 #

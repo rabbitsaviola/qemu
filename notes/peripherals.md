@@ -591,11 +591,15 @@ vCPU 停住几十毫秒；调色板流要跑两次。只有私有格式走这条
 `hw/arm/sifli-sf32lb52x.c` 里接上），**不是**让 EPIC 去读 EZIP 的 MMIO 窗口
 ——那不是内存，按内存读什么也解不出来。
 
-谁吃这份数据由 EPIC 侧决定：`COENG_CFG.EZIP_EN`(bit0) 置起，`EZIP_CH_SEL`
-(bits[2:1]) 选中某一层的 channel。**channel 不是图层号**：HAL 的 `LayerIdx2CH()`
-（`bf0_hal_epic.c:1445`）把 VL 编成 0、L0 编成 1。52x 上
-`EPIC_COENG_CFG_EZIP_EN` 存在，所以 HAL 走 `COENG_CFG` 这条路，不是每图层
-`CFG.EZIP_EN` 那条（`bf0_hal_epic.c:1725`）。
+谁吃这份数据由 EPIC 侧决定，两套写法：
+
+- 52x/56x/57x 有全局 `COENG_CFG`：`COENG_CFG.EZIP_EN`(bit0) 置起，
+  `EZIP_CH_SEL`(bits[2:1]) 选中某一层的 channel。**channel 不是图层号**：
+  HAL 的 `LayerIdx2CH()`（`bf0_hal_epic.c:1445`）把 VL 编成 0、L0 编成 1。
+- 58x 没有 `COENG_CFG`：每层用自己的 `CFG.EZIP_EN`（bit31）声明输入来自
+  EZIP，`MISC_CFG.EZIP_SEL` 选解码器（`bf0_hal_epic.c:1593-1604`）。
+  只看全局寄存器会把 58x 的 EZIP 图层当普通内存层，把压缩流按 ARGB8888
+  画成噪声。
 
 **窗口（`START_POINT`/`END_POINT`）在 EPIC 输出模式下确实会写进寄存器**
 （`bf0_hal_ezip.c:288-324`），列在 bit31:16、行在 bit15:0。硬件只解这一块矩形
@@ -725,7 +729,8 @@ L1=bit3、L2=bit4、VL=bit5）、`WIDTH`（字节步进）、`A4`(bit0) 和 `ACT
 
 `COENG_CFG.EZIP_EN` 置起时，被 `EZIP_CH_SEL` 选中的那一层**不从 `SRC` 取像素**
 ——它的输入是 EZIP 解码出来的帧。`VL_SRC` 这时仍然指着压缩流，照普通图层读会
-把位流当像素画。模型从 EZIP 设备的 link（属性 `ezip`，机器接的）取帧，几何和
+把位流当像素画。**58x 没有 `COENG_CFG`，改由每层 `CFG.EZIP_EN`(bit31) 点名**
+（见 §6.5）。模型从 EZIP 设备的 link（属性 `ezip`，机器接的）取帧，几何和
 alpha 的规矩见 §6.5；没有帧可用时记一笔并跳过该层。
 
 只有 `CH_SEL` 指到的那一层吃 co-engine，其余照旧读 `SRC`。带缩放时这条路和
@@ -1004,6 +1009,13 @@ SRC + (y - y0) * stride + (x - x0) * bytes_per_pixel
 的 `SPI_LCD_FORMAT` 决定。转换是硬件做的，所以模型自己做 RGB888→RGB565。
 RGB888 在内存里是 **B,G,R**（小端），别按 R 开头解。
 
+**压缩层（56x/58x）**：`LAYER0_DECOMP`（偏移 `0x034`）的 bit0 打开时，这一层
+在内存里不是 RGB565 而是 EXTDMA 压出来的 12-bit 流：每行四个像素打成 6 字节
+（每像素 RGB444，小端），`LAYER0_CONFIG.WIDTH` 仍是**压缩后**的字节行距（390
+像素是 588 字节）。模型按 6 字节一组取 4 个 12-bit 值，按位复制扩回 RGB565。
+打包和拆包必须互为逆运算；与硬件量化器不必逐位一致，因为固件只把这块内存
+交给自己的 LCDC 解压，从不按像素读回。
+
 **影子显存是必需的**，不是优化：LVGL 每次只送脏矩形，没有影子的话屏幕只会
 留下最后那一小块。推画面用 `qemu_create_displaysurface_from()` 零拷贝包一层
 （`ramfb.c` 的路子）+ `dpy_gfx_update_full()`，**不需要定时器**——UI 自己以
@@ -1127,9 +1139,13 @@ EXTDMA 填完行 → PTC1.ISR.TCIF4 → HAL_LCDC_PTC_IRQHandler
 ```
 
 模型只实现 HAL 看得见的三个状态（`hw/display/sifli-ramless.c`，
-`0x40020000` / IRQ 68 加 EXTDMA 的 `0x40017000`）：
+`0x40020000` / IRQ 68 加 EXTDMA 的 `0x40017000` / IRQ 77）：
 
 - 写 `EXTDMA.CCR.EN` 之后 `CNDTR` 落 0，`DPI_HW_FSM_START()` 的等待才出得来；
+  `CCR.EN` 也用于**普通 memcpy**（`EXT_DMA_START_ASYNC` 的调用方，例如 DPI
+  行缓冲的填充），此时 `CMPRCR.CMPREN` 为 0；而 58x 的 LVGL 整帧 flush 走的是
+  压缩路径（`CMPREN` = 1）。两种完成都靠 EXTDMA 自己的中断线（IRQ 77，由
+  `ISR & CCR` 的使能位驱动），与 PTC 的 IRQ 68 分开；
 - 每次帧边界置 `PTC1.ISR` 的 TCIF4（bit3），并同时把 IER 的 TCIE4 打上，
   `HAL_LCDC_PTC_IRQHandler()` 才能放 `draw_sem`；
 - 关屏时 `DPI_HW_FSM_STOP()` 往 `PTC1.MEM3` 写 `0xaabb0000`，PTC 停止程序把

@@ -56,6 +56,8 @@ enum {
     LCDC_LAYER0_FILTER  = 0x028 / 4,
     LCDC_LAYER0_SRC     = 0x02c / 4,
     LCDC_LAYER0_FILL    = 0x030 / 4,
+    /* 56x/58x only; 52x/57x do not decompress a layer. */
+    LCDC_LAYER0_DECOMP  = 0x034 / 4,
 
     /*
      * The interface block from LCD_CONF down, and DPI_CTRL, are absent on
@@ -88,6 +90,13 @@ struct SifliLcdcState {
     /* Resolved from the "variant" property at realize. */
     const struct SifliLcdcVariant *variant;
     char *variant_name;
+
+    /*
+     * True where LAYER0_DECOMP exists: the series can read a layer the
+     * EXTDMA stored compressed. The bit in that register turns it on per
+     * frame, so this state is only the "does the block exist" half.
+     */
+    bool has_decomp;
 
     /*
      * Command path -- LCD_WR + LCD_SINGLE, the controller talking to the
