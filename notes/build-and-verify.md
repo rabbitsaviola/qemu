@@ -103,8 +103,8 @@ if (data->implements_type &&
 | 手写 TypeInfo 带 `.interfaces = arm_machine_interfaces` | 同上 | 同上 |
 | **裸 `DEFINE_MACHINE(...)`** | **无** | **两边都没有（静默失效）** |
 
-最后一行的真实事故：上游 `max78000fthr` 曾经因为漏掉接口**从 `-M help` 里消失**，
-编译不报错、`-M` 也选不到，后来靠 `d9dd5dad31` 补回。
+最后一行的实例：上游 `max78000fthr` 因为漏掉接口**从 `-M help` 里消失**，
+编译不报错、`-M` 也选不到。
 
 **为什么 aarch64 也能跑 Cortex-M**：两个二进制编译自同一份 `target/arm/`，
 `cortex-m33` 就在 `target/arm/tcg/cpu-v7m.c`，区别只是 `TARGET_AARCH64` /
@@ -141,10 +141,6 @@ rt_kprintf → drv_usart.c 的 sifli_putc → 写 USART1->TDR
 链路上任何一环断了，一行字都出不来。而**带上 `-semihosting` 就等于绕开了要验的
 东西**——那会让固件用 `BKPT 0xAB` 把字符直接交给宿主（`semihosting/arm-compat-semi.c`），
 一个 HAL 寄存器都不碰。
-
-> 早先这里跑的是 `qemu-support` 的 `hello_qemu`（`qemu_cortex_m33` 桩板），
-> 它走 semihosting，只证明内存/CPU/NVIC/SysTick 对了。真实 HAL 能跑之后那一项
-> 就被这项完全覆盖，删掉了。
 
 固件构建：
 
@@ -440,7 +436,7 @@ check done
 **不给 `ezip-tool=` 时这一项必须干净地失败**（`Total: 1, Fail: 1`，几秒内退出），
 不能挂住。EPIC 清"EZIP 在跑"的标志只在完成回调里做、回调只在 END 时调，所以
 输出给 EPIC 的作业报错误位会把固件钉死在 `while (epic->coeng_state)`。
-这是模型上真踩过的坑，见 `peripherals.md` §6.5。
+这是模型必须保持的行为，见 `peripherals.md` §6.5。
 
 #### `single_mode` —— co-engine 图层**带缩放**（EZIP + `SCALE_RATIO`）
 
@@ -496,14 +492,11 @@ monitor socket）；**390 像素宽时 PPM 的行距是 1172 不是 1170**。
 处的像素。寄存器值在冻住的那一刻从 `0x50007020` 起读（TL/BR、`0x5000703c`/`:40`
 是 `SCALE_RATIO_H/V`、`0x50007114`/`:118` 是 `SCALE_INIT_CFG1/2`）。
 
-**`multiple = 1` 这一档不能按寄存器判。** 曾经这里写的是"`SCALE_RATIO` 是
-0x10000、`SCALE_INIT` 全 0"，实抓**不是**：m1 冻住时读到 `SCALE_RATIO_H` =
-0x140、`VL_EXTENTS` 是 `max_col` = `max_line` = 2、`VL_TL_POS` = (0,0)、
-`VL_BR_POS` = (389,449)——整画布，根本不是这次作业的值。原因是未变换的
-co-engine 路 HAL 压根不碰 VL 那几个寄存器，读回来的是**上一个作业的残留**；
-m2/m3 才自洽（`EXTENTS` 的 max_col/max_line = 204/207，正好对上 205×208 的资产）。
+**`multiple = 1` 这一档不能按寄存器判。** 未变换的 co-engine 路 HAL 不碰 VL
+那几个寄存器，m1 冻住时读回的是**上一个作业的残留**（整画布，不是这次的值）；
+m2/m3 才自洽（`EXTENTS` 的 max_col/max_line = 204/207，对上 205×208 的资产）。
 所以 m1 只按内容判：包围盒 (92,121) 205×208、且与当场解出来的资产 1:1 逐像素
-相等（42640/42640），负对照在这一档没有意义——它本来就是"1:1 原样贴"。
+相等（42640/42640）。负对照在这一档没有意义——它本来就是"1:1 原样贴"。
 
 #### `single_mode` —— **内存图层**带缩放（RGB565 + `SCALE_RATIO`）
 
@@ -571,8 +564,8 @@ Fill framebuffer addr=0x60400000, w=390, h=450, size=351000(Bytes)
   核：`arm-none-eabi-nm <elf> | grep framebuffer`。
 
 之后**每 3 秒**重复一行 `Fill framebuffer`，另有**每 5 秒**一行 `__main loop__`
-（主循环的存活信号）。这两个周期是时间基准的判据，见 `peripherals.md` §3——
-tick 修好之前 45 秒只出一帧。
+（主循环的存活信号）。这两个周期是时间基准的判据，见 `peripherals.md` §3；
+tick 坏掉时帧长会拉到几十秒。
 
 屏幕是整屏换帧、七帧循环（`main.c:354-361`），顺序是答案的一部分：
 
@@ -673,8 +666,8 @@ if ($realfile =~ /.*\/hw\/.*/ && $line =~ /\bqemu_bh_new(_guarded)?\s*\(/) {
 ```
 
 相对路径 `hw/dma/sifli-dma.c` 里**没有** `/hw/` 这个子串（它以 `hw/` 开头，前面
-没有斜杠），规则不触发，报出来的是 0 errors——**假通过**。这一条真的漏过一次：
-两个新设备都用了 `qemu_bh_new()`，相对路径下一路全绿，换成 `$PWD/...` 才报出来。
+没有斜杠），规则不触发，报出来的是 0 errors——**假通过**；用相对路径查
+`qemu_bh_new()` 就会漏掉。
 
 `verify-sifli.sh` 第 3 项已经改成传绝对路径了。
 
@@ -748,17 +741,14 @@ git log -1 --format=%B | grep -E "^(Signed-off-by|Co-Authored-By)"
 PR #1 的验收对象是 `example/multimedia/lvgl/watch`（v8），它一次盖住字体、
 EZIP 调色板、EPIC 图层变换、LCDC 帧路径和触控。构建两块 52x 板：
 
-四系列的自动化现状、失败现场和设计取舍见
-`notes/watch-regression-design.md`；本节仍是 52x 板的手工过程。
+四系列的自动化入口、失败现场和设计取舍见
+`notes/watch-regression-design.md`；本节只记 52x 板的手工过程。
 
-现状：52x/56x/57x 用原样固件、58x 用板级默认双核构建都能到
-`Trans-anim finish`；58x 的截图与它先前的单核构建逐像素一致。ACPU 的模型和
-qtest/verify 的模块检查见 `notes/peripherals.md` §12.10，双核端到端的结果和
-设计见 `notes/sf32lb58x-acpu-design.md`。56x/57x/58x 各自补的模型缺口（56x 的
-HPSYS IDR、AES bypass 拷贝、58x 的 EXTDMA memcpy/IRQ、压缩层和每层 EZIP）
-记在 `notes/peripherals.md` §7.6、§9.2、§9.6、§9.9。四系列的自动入口是
-verify 的 `[19]`；四个固件路径用 `SIFLI_WATCH52_FW` / `...56...` /
+四系列都能到 `Trans-anim finish`（58x 用板级默认双核构建）。自动入口是
+verify 的 `[19]`，四个固件路径用 `SIFLI_WATCH52_FW` / `...56...` /
 `...57...` / `...58...` 覆盖，58x 还要同一次构建的 `acpu/output/acpu.bin`。
+模型侧的设计见 `notes/peripherals.md` §12.10 和
+`notes/sf32lb58x-acpu-design.md`。
 
 ```bash
 cd ~/code/sifli-sdk && source ./export.sh
@@ -789,15 +779,14 @@ socket。截出来的 PPM 每行按 4 字节对齐（390 像素 = 1170 字节，
 判据和结果：主菜单（时钟、邮件、天气、闹钟图标 + 大号中文）出现，串口没有
 assert/panic，freetype 字体和 0x13 调色板图标都正常；`-device ft6146` 的
 坐标是板级接线（lchspi-ulp 是 i2c1/PA41），不接它触控驱动会打
-`bus err:1, xfer:0/2 ... reset and send 9 clks` 然后继续（NACK 现在在地址
-阶段就返回错误，不再是以前的 `i2c sem timeout`），不影响显示。两块板的截图
-逐字节相同（64867 个非黑像素，0 像素差）。PR 里"和真机差 0.84%"需要真机
-截图，本地没有参考图，跑不出来。
+`bus err:1, xfer:0/2 ... reset and send 9 clks` 然后继续（NACK 在地址阶段
+就返回错误），不影响显示。两块板的截图逐字节相同（64867 个非黑像素，
+0 像素差）。PR 里"和真机差 0.84%"需要真机截图，本地没有参考图，跑不出来。
 
 lchspi-ulp 的充电器 AW32001 挂在 i2c2 上，模型里没有这颗从机。I2C 模型在
 地址 NACK 时只报 `BED`、不报 `TE`（`peripherals.md` §10.1），固件立刻走完
-错误路径继续，所以**不需要给它挂设备**。修好前这块板开机到主菜单约 31 秒，
-修好后约 4.5 秒，和 n16r8 的 3–6 秒相当。
+错误路径继续，所以**不需要给它挂设备**。这块板开机到主菜单约 4.5 秒，和
+n16r8 的 3–6 秒相当。
 
 ---
 
@@ -950,7 +939,7 @@ LCDC 帧路径任何一段错了，尺寸、像素数或采样点颜色都会对
 
 ---
 
-## 4. 环境坑（踩过的）
+## 4. 环境坑
 
 ### ① 仓库里的 CRLF
 
@@ -1056,9 +1045,8 @@ arm-none-eabi-gdb -q -ex 'target remote :1234' \
 
 58x 的 HCPU/ACPU 在 `info threads` 里各是一个线程，可以分别切过去。没有装
 `gdb-multiarch` 不影响——宿主 gdb 不认识 ARM，要的是这个交叉 gdb。实在没有
-交叉 gdb 时再退回临时 `fprintf(stderr, ...)` 打地址（上次就是靠打出的指针
-地址，发现崩溃对象恰好是 machine 自己，从而定位到
-`memory_region_init_rom()` 会对 owner 做 `DEVICE()`）。
+交叉 gdb 时再退回临时 `fprintf(stderr, ...)` 打地址；对象生命周期类的崩溃
+可以顺带看 owner（`memory_region_init_rom()` 会对 owner 做 `DEVICE()`）。
 
 **不开固件就读写外设寄存器**：用 qtest。它的 `writel`/`readl` 走
 `address_space_write/read`，和外设 MMIO 是同一条路，而且在机器建好、复位完成
@@ -1197,7 +1185,3 @@ Intel 得再加一个 x86_64 的 job，而 GitHub 现在只有付费的 larger r
 | Windows | 每个从 `/mingw64` 解析的 DLL 在不在 exe 旁边 | `build-dist.sh` |
 
 两条不满足都直接 `exit 1`。
-
-（Linux 早先也打过库，当时同样需要这个检查——而且**正是它抓到了真 bug**：我按
-真实文件名拷贝，加载器按 SONAME 找，`libglib-2.0.so.0.8000.0` 和
-`libglib-2.0.so.0` 对不上，等于没打。当时"能跑"是假象。）
