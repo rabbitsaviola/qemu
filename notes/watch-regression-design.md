@@ -39,7 +39,7 @@ scons --board=sf32lb58-lcd_n16r32n1_qspi_hcpu -j8
 公共部分：`E=$HOME/code/sifli-sdk/tools/png2ezip/ezip_linux`，`-display none`，
 `-serial file:...`，`-monitor unix:...,server=on,wait=off`。
 
-### 52x（当前唯一通过）
+### 52x
 
 ```bash
 B=~/code/sifli-sdk/example/multimedia/lvgl/watch/project/build_sf32lb52-lcd_n16r8_hcpu
@@ -67,118 +67,115 @@ B=~/code/sifli-sdk/example/multimedia/lvgl/watch/project/build_sf32lb52-lcd_n16r
 -M "sf32lb57x,ezip-tool=$E" -device sifli-lcd-panel \
   -kernel .../build_sf32lb57-dpi-hdk_n16r8_qspi_hcpu/main.elf
 
+# 58x 默认（双核）固件还要把 ACPU 镜像装到 RAM6；ACPU 模型通过前先用
+# 单核构建验证 UI 路径。双核命令见 notes/sf32lb58x-acpu-design.md。
 -M "sf32lb58x,ezip-tool=$E" -device sifli-lcd-panel \
-  -kernel .../build_sf32lb58-lcd_n16r32n1_qspi_hcpu/main.elf
+  -device loader,file=.../build_sf32lb58-lcd_n16r32n1_qspi_hcpu/acpu/output/acpu.bin,addr=0x20200000 \
+  -kernel .../build_sf32lb58-lcd_n16r32n1_qspi_hcpu/output/main.bin
 ```
 
 56x 用 `main.elf` 或 `output/main.bin` 结果相同（两种都试过）。
 
-## 现状：只有 52x 通过
+## 现状（2026-12-07）：四系列到 `Trans-anim finish`
+
+### 52x
+
+通过。screendump 390×450（527415 字节），非黑像素 6.4 万～6.6 万，随抓图
+时机浮动。
 
 ### 56x
 
-停在字体初始化，串口：
+两处根因，都是模型缺口：
 
-```
-lvsf_font_load: faces 1 ft_cache_size 300000
-Error in FT_Init_FreeType: -1
-Assertion failed at function:lvsf_font_load, line number:357 ,(0)
-```
+1. `FT_Init_FreeType` 返回 -1。SDK 预编译的 `libTiny_font_gcc.a` 在
+   `FT_Init_FreeType` 入口读 `0x4000b000+4`（HPSYS_CFG.IDR）和
+   `0x5000b000+4`，用 `0xfff00000` 掩码比较 `0xc2000000`，不符就返回
+   -1。56x 的 IDR 复位值原先只有 `0x00000707`，SID（bits 31:24）是 0；
+   改成和 52x/57x/58x 一样的 `0xc2000707` 后字体初始化通过。
+2. 之后卡在 `partial_done_cb`。56x 的 1024 宽 DPI_AUX 模式占着 EXTDMA，
+   `drv_lcd_fb.c` 在 `LCD_HOR_RES_MAX`(1024) > `LCDC_DPI_MAX_WIDTH`(512)
+   时把 `use_extdma` 清 0，整屏连续 flush 因此走 AES bypass 拷贝
+   （`drv_aes_copy_async`），完成回调依赖 AES_IRQn（67）。56x machine
+   之前没有 AES 设备，拷贝永不完成。补 `TYPE_SIFLI_AES`（base
+   `0x4000d000`，IRQ 67）后过转场。
 
-证据：
-
-- 从 monitor 读回的 `app_ft_memheap`（0x2005279c）：pool `0x60258000`、
-  `pool_size=400000`（0x61a80）、`available_size=399928`（0x61a38），只用了
-  72 字节——正好是 `FT_MemoryRec`。所以不是简单的堆耗尽。
-- `app_ft_cache` 在 `0x60258000`，属于 `.RW_PSRAM1`（0x60000000，0x3dda60）；
-  `.RW_PSRAM2` 在 0x60800000（0x258000），`psram-size=0xc00000` 已覆盖。
-- 按正确的 1024×600、不挂面板设备重跑，仍在同一处失败；screendump 是
-  1843216 字节（1024×600，行距 3072），失败发生在第一次画帧之前。
-- 用 qtest 在 `0x60800000` 和 `0x60258000` 读写都正常，映射不是问题。
-
-未证实的假设：字体加载之前，ramless/LCD framebuffer 的写路径把 FT cache 或
-memheap 写坏了，导致 `FT_LibraryRec` 的分配失败/读到垃圾。下一步用 gdb 在
-`rt_memheap_alloc` 上打印最后一次请求的 size，或在 LCD 初始化后重读 memheap
-的自由链表，确认是否被踩。**先找根因，不要在字体代码里绕。**
+验收：串口到 `Trans-anim finish`；screendump 1024×600、1843216 字节，
+非黑像素约 25 万；不挂面板设备（ramless DPI）。
 
 ### 57x
 
-能启动、认屏，卡在第一次 flush：
-
-```
-Found lcd co5300 id:331100h
-Trans-anim setup done.
-Assertion failed at function:partial_done_cb, line number:333 ,(RT_EOK == err)
-```
-
-`partial_done_cb` 在 `middleware/lvgl/lv_drivers/lv_lcd.c:333`，等的是
-`rt_sem_take(&lcd_sema, LCD_FLUSH_EXP_MS)`；信号量由 `lcd_flush_done` 释放，
-而它作为 `drv_lcd_fb_write_send()` 的完成回调，依赖
-`rtos/rtthread/bsp/sifli/drivers/drv_lcd_fb.c` 里的事件/DMA 链：
-`EVENT_WRITE_DONE` → `write_fb_async()` → `write_fb_cb_done_send()` →
-`fb_flush_start()`。模型现在会画 EPIC 图层，但没有把这条 LCDC/QSPI
-帧完成事件交回去。
+根因不是 LCDC EOF，而是 flush 的 AES 拷贝没完成（57x 没有 EXTDMA，
+`drv_lcd_fb.c` 同样走 AES bypass）。补 `sifli-aes` 模型后过
+`partial_done_cb` 并到 `Trans-anim finish`。screendump 390×450，与 52x
+参考图逐像素差不超过 RGB444 量化容差。
 
 ### 58x
 
-同样到 `Trans-anim setup done`，然后：
+单核（`CONFIG_DRV_EPIC_NEW_API_SINGLE_CORE=y` 的临时构建）通过：串口到
+`Trans-anim finish`，screendump 390×450，布局与 52x 一致、颜色差在
+RGB444 量化范围内。
 
-```
-[109843] I/drv.lcd lcd_task: Found lcd co5300 id:331100h
-[113349] I/APP.SCHE app_watc: Trans-anim setup done.
-Assertion failed at function:acpu_run_task, line number:143 ,(RT_EOK == err)
-```
+模型侧三处缺口：
 
-板级配置选了 `CONFIG_DRV_EPIC_NEW_API_DUAL_CORE_HCPU`（见构建目录
-`rtconfig.h`），`drv_epic_rl_mng.c` 把 EPIC render list 通过
-`ipc_queue_write()` 发给 ACPU，再 `rt_sem_take(sem, 1000)` 等回执；
-`acpu_ctrl.c:143` 的超时断言就是这么来的。machine 只跑 HCPU，没有 ACPU 核，
-也没有 IPC/mailbox。另外注意 58x 认屏用了约 110 秒，默认 180 秒超时只是勉强
-够用；ACPU 超时可能在重试。
+1. EXTDMA 只当压缩引擎建模不够：`drv_lcd_fb.c` 还用它做普通 memcpy
+   （`EXT_DMA_START_ASYNC`），完成靠 EXTDMA 中断（77），ramless 设备需要
+   第二条 IRQ 线和 `CNDTR` 归零。
+2. LVGL framebuffer 是压缩的：`CMPRSR` 给宽度/组数，`CMPRNDTR` 计 32 位
+   字；每行 390 像素压成 588 字节（RGB444，4 像素 6 字节）。LCDC 侧
+   `LAYER0_DECOMP` 打开时按同一格式解压。
+3. 58x 的 EPIC 没有 `COENG_CFG`：每层用 `CFG.EZIP_EN`（bit 31）声明自己
+   由 EZIP 供像素，MISC_CFG.EZIP_SEL 选解码器。模型原先只认 52x/56x/57x
+   的全局 `COENG_CFG`，把 EZIP 压缩流当 ARGB8888 读，图标区和文字区因此
+   是噪声。
 
-## 设计取舍
+板级默认的 `DUAL_CORE_HCPU` 构建仍停在 `acpu_run_task` 超时，因为 ACPU
+没跑；ACPU 设计见 `notes/sf32lb58x-acpu-design.md`。
 
-**D1（57x/56x）LCD framebuffer 完成路径**：应该按硬件建模——LCDC 的
-frame-done/EOF、EXTDMA（56x 还有 PTC1 ramless）——让
-`drv_lcd_fb_write_send()` 现有代码自己走完，而不是在 machine 里伪造事件。
-52x 已经能在这条链上完成 flush，先对照它的 LCDC/面板路径把完成事件放在哪
-一步。57x 走 QSPI 屏，帧入口仍是 `COMMAND.START`，但它的接口寄存器偏移被
-variant 表搬过家，要确认 flush 走的是哪一条。**证伪**：在 57x 上让一次
-flush 的 `EVENT_WRITE_DONE` 事件到达，串口应越过 `partial_done_cb`；如果
-仍然超时，说明等的是另一路中断。
+## 设计取舍与结果
 
-**D2（56x）ramless 写路径**：复用它已有的 PTC1 + EXTDMA 模型（§9.6），先
-确认 FT 堆被踩的根因。**证伪**：把 LCD framebuffer 关闭或把 FT cache 临时
-挪到 SRAM 后 watch 能过字体初始化，说明是写路径踩内存；如果仍然 `-1`，要
-回到 freetype 分配器本身。
+**D1（57x/56x）LCD framebuffer 完成路径**：按硬件建模拷贝引擎和它的完成
+中断，不在 machine 里伪造 `EVENT_WRITE_DONE`。结果：57x 的 flush 不走
+LCDC EOF，而是 `drv_lcd_fb.c` 的 AES bypass 拷贝；56x 的整屏 flush 同样
+走 AES（EXTDMA 分支没编进该 build）。两系列都靠 `sifli-aes` 的 DONE
+中断越过 `partial_done_cb`。56x 的 ramless PTC/DPI 仍是画帧路径，没有
+被绕过。
 
-**D3（58x）ACPU 还是单核**：SDK 支持
-`CONFIG_DRV_EPIC_NEW_API_SINGLE_CORE`。两条路：
+**D2（56x）ramless 写路径**：`FT_Init_FreeType: -1` 与堆/写路径无关，是
+预编译字体库读 HPSYS_CFG.IDR 的 SID 位；修正 IDR 复位值即可。字体通过后
+才暴露出第二个缺口（AES 拷贝），见 D1。原先“写路径踩 FT 堆”的假设被
+证伪。
 
-- 单核：改板级配置重编，最快能让 watch UI 跑起来，但不是板子的默认固件，
-  验收口径要说明；
-- ACPU：给 machine 加第二颗 Cortex-M33、共享内存和 mailbox/IPC，工作量大，
-  应该独立设计，不能和 watch 回归混在一笔。
-
-建议先按用户意见定，默认先走单核只为把 UI 路径打通，ACPU 另立设计文档。
+**D3（58x）ACPU 还是单核**：单核构建已把 UI 路径打通，但板级默认是
+`DUAL_CORE_HCPU`，验收必须回到默认构建。ACPU 需要第二颗 M33、RAM6–9、
+Mailbox/IPC 和 EPIC 中断分叉，单独设计：
+`notes/sf32lb58x-acpu-design.md`。在 ACPU 通过之前，`[19]` 不加入。
 
 **D4（验证项）**：四系列都能过之后再在 `verify-sifli.sh` 加 `[19]`，用
 `SIFLI_WATCH52_FW` / `...56...` / `...57...` / `...58...` 覆盖固件路径，缺
 固件 `[SKIP]`。断言：串口 marker、无 assert/panic、screendump 尺寸与非黑
 像素下限、若干采样点颜色（从 52x 参考图取），并且故意改坏一处模型时检查
-必须挂。**在四系列绿之前不要提交只覆盖 52x 的检查。**
+必须挂。58x 的 `[19]` 使用默认双核固件，同时需要 `acpu/output/acpu.bin`。
+
+**D5（自动化补齐）**：bring-up 发现的每条模型缺口都在 qtest 或 verify 里有
+独立检查，不依赖手表截图的肉眼判断：56x IDR 的 SID 在 qtest `[19d]`；56x
+的 LCDC variant 与解压路径在 verify `[8b]`（56x/58x 两个 machine 都跑）；
+AES bypass 的完成与 W1C 在 qtest `[19c]`（56x）/ `[57-6]`（57x），56x 真实
+flush 另由 `[12]` 端到端覆盖；EXTDMA 的压缩拷贝、普通 memcpy 和中断在
+qtest `[19b]`（56x）与 `[19e]`（58x 的映射和 IRQ 接线）；58x 每层
+`CFG.EZIP_EN` 在 qtest `[18b]`（无帧时该层必须跳过，不能回退去读 SRC）。
+这些检查都做过变异验证。`[19]` 仍等 ACPU 双核固件，端到端覆盖
+LVGL→EPIC→LCDC。
 
 ## 新会话怎么开始
 
 1. 读这份文档、`AGENTS.md`、`notes/build-and-verify.md` §⑦、
    `notes/peripherals.md` §9（LCDC/EPIC）和 §12（跨系列差异）。
-2. 重建四份固件，先复现 52x 通过和另外三条失败，确认环境一致。
-3. 从 57x 入手：找 52x 在 `drv_lcd_fb_write_send()` 这条链上已经 modeled
-   的完成点，补 57x 的 LCDC/QSPI 帧完成，再用一次 mutation（把完成事件去掉）
-   确认检查会挂。
-4. 再做 56x 的堆被踩根因；最后按用户决定处理 58x 的单核/ACPU。
-5. 四系列都过后，把 `[19]` 加进 `verify-sifli.sh`，更新
-   `notes/build-and-verify.md` 的项数和命令表，跑完整套 verify。
+2. 重建四份固件，用本文的命令复现 52x/56x/57x 与 58x 单核通过。
+3. 按 `notes/sf32lb58x-acpu-design.md` 实现 ACPU，先把默认双核固件跑过
+   `Trans-anim finish`。
+4. 把 `[19]` 加进 `verify-sifli.sh`，更新 `notes/build-and-verify.md` 的
+   项数和命令表，跑完整套 verify；最后做一次 mutation（比如去掉 mailbox
+   ITR 的 ISR 置位）确认检查会挂。
 
 ## 不要做的事
 
