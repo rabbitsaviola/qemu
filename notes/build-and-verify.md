@@ -748,6 +748,9 @@ git log -1 --format=%B | grep -E "^(Signed-off-by|Co-Authored-By)"
 PR #1 的验收对象是 `example/multimedia/lvgl/watch`（v8），它一次盖住字体、
 EZIP 调色板、EPIC 图层变换、LCDC 帧路径和触控。构建两块 52x 板：
 
+四系列的自动化现状、56x/57x/58x 的失败现场和设计取舍见
+`notes/watch-regression-design.md`；本节仍是 52x 板的手工过程。
+
 ```bash
 cd ~/code/sifli-sdk && source ./export.sh
 cd example/multimedia/lvgl/watch/project
