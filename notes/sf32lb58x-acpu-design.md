@@ -103,10 +103,16 @@ per-CPU context 表，只改 `max_cpus` 时第二颗核起线程会断言；`min
 MAILBOX2（`0x50002000`，LCPU）不在本任务内；先只映射 MAILBOX1，LCPU 相关
 通道（C1/C2）存寄存器不产生行为，并在注释里写明。
 
-**D5 EPIC 中断分叉。** ACPU 的 render-list 等待由 `EPIC_IRQn` 唤醒，同一个
-EPIC 设备的 IRQ 要同时进 HCPU 和 ACPU 的 NVIC。本树的 QEMU 没有
+**D5 中断分叉。** ACPU 的 render-list 等待由 `EPIC_IRQn` 唤醒，同一个 EPIC
+设备的 IRQ 要同时进 HCPU 和 ACPU 的 NVIC。本树的 QEMU 没有
 `qemu_irq_split()`，所以 EPIC 加第二个 `qemu_irq` 输出，machine 把它接到
 ACPU 的 IRQ 62。LCD 面板帧完成的路径仍在 HCPU，不改。
+
+同样的分叉要加到 EZIP：带 co-engine 的 render list 在 EPIC 完成回调里看到
+`coeng_state` 非零就返回，收尾和 `epic_sema` 的释放由 EZIP 的完成中断完成
+（`EPIC_EzipCpltCallback`，`bf0_hal_epic.c:6138`）。EZIP 原来只有接 HCPU 的
+一路输出，双核运行时会停在 `wait_hw_done()`；现在第二个输出接 ACPU 的
+IRQ 89。
 
 **D6 其他外设。** ACPU 镜像的 rtconfig 里还有 UART4 console、LPTIM2
 hwtimer、DMA、GPIO、SPI flash、AES。它们和 HCPU 共用同一份模型：
@@ -163,12 +169,15 @@ B=~/code/sifli-sdk/example/multimedia/lvgl/watch/project/build_sf32lb58-lcd_n16r
 
 ## 状态
 
-- 2026-12-07：设计与实现完成。qtest `[19f]`/`[19g]` 覆盖 RAM6-9、mailbox
-  的方向与掩码；verify `[8c]` 用 TCG 让 HCPU 写 `RSTR2.ACPU` 释放第二颗核，
-  ACPU 自己从 RAM6 取向量，响应 EPIC 的 IRQ 62 和 mailbox 的 C3→IRQ 78，
-  再用 C4 回执到 HCPU 的 IRQ 78。58x 默认双核 watch 的端到端还没有跑，
-  下一步用它做验收。
-- 默认双核固件复现：`Trans-anim setup done` 后
+- 2026-12-07：设计与实现完成。qtest `[19f]`/`[19g]`/`[19h]` 覆盖 RAM6-9、
+  mailbox 的方向与掩码、EZIP 的两条中断线；verify `[8c]` 用 TCG 让 HCPU 写
+  `RSTR2.ACPU` 释放第二颗核，ACPU 自己从 RAM6 取向量，响应 EPIC 的 IRQ 62、
+  EZIP 的 IRQ 89 和 mailbox 的 C3→IRQ 78，再用 C4 回执到 HCPU 的 IRQ 78。
+- 默认双核 watch 已经端到端跑通：板级 `CONFIG_DRV_EPIC_NEW_API_DUAL_CORE_HCPU=y`
+  构建出的 `main.bin` 配同一次构建的 `acpu.bin`，串口出现 `Trans-anim finish`，
+  390×450 截图与单核 58x 逐像素一致。
+- 默认双核固件复现（修复前）：`Trans-anim setup done` 后
   `Assertion failed at function:acpu_run_task, line number:143`；串口另有
-  `[I/FAL] The FAL MTD NOR device (acpu) created successfully`，说明 flash
-  分区已经登记，缺的只是真正运行的 ACPU 和 IPC 回执。
+  `[I/FAL] The FAL MTD NOR device (acpu) created successfully`。定位结果是
+  带 EZIP 图层的 render list 在 EPIC 回调里提前返回后，等不到只接到 HCPU 的
+  EZIP 完成中断。

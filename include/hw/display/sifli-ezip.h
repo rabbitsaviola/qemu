@@ -116,7 +116,9 @@ struct SifliEzipState {
     SysBusDevice parent_obj;
 
     MemoryRegion mmio;
+    /* irq: HCPU; irq_acpu: the ACPU that can drive the co-engine. */
     qemu_irq irq;
+    qemu_irq irq_acpu;
 
     uint32_t reg[SIFLI_EZIP_NUM_REGS];
 

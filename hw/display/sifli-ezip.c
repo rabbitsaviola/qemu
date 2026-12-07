@@ -749,6 +749,7 @@ static void ezip_update_irq(SifliEzipState *s)
                      s->reg[SIFLI_EZIP_INT_MASK / 4] & 0x3f;
 
     qemu_set_irq(s->irq, armed != 0);
+    qemu_set_irq(s->irq_acpu, armed != 0);
 }
 
 static void ezip_complete(SifliEzipState *s, uint32_t status)
@@ -1050,6 +1051,7 @@ static void sifli_ezip_init(Object *obj)
     SifliEzipState *s = SIFLI_EZIP(obj);
 
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq_acpu);
 
     memory_region_init_io(&s->mmio, obj, &sifli_ezip_ops, s,
                           TYPE_SIFLI_EZIP, SIFLI_EZIP_MMIO_SIZE);

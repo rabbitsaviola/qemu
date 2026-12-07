@@ -67,8 +67,8 @@ B=~/code/sifli-sdk/example/multimedia/lvgl/watch/project/build_sf32lb52-lcd_n16r
 -M "sf32lb57x,ezip-tool=$E" -device sifli-lcd-panel \
   -kernel .../build_sf32lb57-dpi-hdk_n16r8_qspi_hcpu/main.elf
 
-# 58x 默认（双核）固件还要把 ACPU 镜像装到 RAM6；ACPU 模型通过前先用
-# 单核构建验证 UI 路径。双核命令见 notes/sf32lb58x-acpu-design.md。
+# 58x 默认（双核）固件要把同一次构建的 ACPU 镜像装到 RAM6；不装的话
+# ACPU 从空 RAM 取向量。细节见 notes/sf32lb58x-acpu-design.md。
 -M "sf32lb58x,ezip-tool=$E" -device sifli-lcd-panel \
   -device loader,file=.../build_sf32lb58-lcd_n16r32n1_qspi_hcpu/acpu/output/acpu.bin,addr=0x20200000 \
   -kernel .../build_sf32lb58-lcd_n16r32n1_qspi_hcpu/output/main.bin
@@ -128,10 +128,12 @@ RGB444 量化范围内。
    的全局 `COENG_CFG`，把 EZIP 压缩流当 ARGB8888 读，图标区和文字区因此
    是噪声。
 
-板级默认的 `DUAL_CORE_HCPU` 构建要第二颗核跑起来。ACPU 已建模：RAM6–9、
-`RSTR2.ACPU` 释放、MAILBOX1 和 EPIC 中断分叉都在 `sf32lb58x` machine 里，
-模块检查 qtest `[19f]`/`[19g]` 与 verify `[8c]` 已通过；默认双核 watch 的端到
-端还没有跑。设计见 `notes/sf32lb58x-acpu-design.md`。
+板级默认的 `DUAL_CORE_HCPU` 构建已经端到端跑通：RAM6–9、`RSTR2.ACPU`
+释放、MAILBOX1、EPIC 和 EZIP 的中断分叉都在 `sf32lb58x` machine 里，模块
+检查 qtest `[19f]`/`[19g]`/`[19h]` 与 verify `[8c]` 通过；默认双核 watch
+到 `Trans-anim finish`，截图与单核 58x 逐像素一致。这里补掉的最后一个缺口
+是 EZIP 的完成中断只接到 HCPU：带 co-engine 的 render list 在 EPIC 回调里
+提前返回后，ACPU 等不到那个中断。设计见 `notes/sf32lb58x-acpu-design.md`。
 
 ## 设计取舍与结果
 
@@ -147,11 +149,12 @@ LCDC EOF，而是 `drv_lcd_fb.c` 的 AES bypass 拷贝；56x 的整屏 flush 同
 才暴露出第二个缺口（AES 拷贝），见 D1。原先“写路径踩 FT 堆”的假设被
 证伪。
 
-**D3（58x）ACPU**：单核构建已把 UI 路径打通，但板级默认是
-`DUAL_CORE_HCPU`，验收必须回到默认构建。ACPU 的第二颗 M33、RAM6–9、
-Mailbox/IPC 和 EPIC 中断分叉已按 `notes/sf32lb58x-acpu-design.md` 建模，
-并有模块检查；剩下的验收是默认双核固件跑到 `Trans-anim finish`，之后再
-加入 `[19]`。
+**D3（58x）ACPU**：单核构建先打通 UI 路径，验收回到板级默认的
+`DUAL_CORE_HCPU` 构建。ACPU 的第二颗 M33、RAM6–9、Mailbox/IPC 以及 EPIC
+和 EZIP 的中断分叉已按 `notes/sf32lb58x-acpu-design.md` 建模；默认双核
+watch 已到 `Trans-anim finish`。EZIP 的分叉是 bring-up 最后发现的缺口：
+它的完成回调负责释放 ACPU 的渲染信号量，线只到 HCPU 时会在
+`wait_hw_done()` 里挂死。
 
 **D4（验证项）**：四系列都能过之后再在 `verify-sifli.sh` 加 `[19]`，用
 `SIFLI_WATCH52_FW` / `...56...` / `...57...` / `...58...` 覆盖固件路径，缺
@@ -166,9 +169,10 @@ AES bypass 的完成与 W1C 在 qtest `[19c]`（56x）/ `[57-6]`（57x），56x 
 flush 另由 `[12]` 端到端覆盖；EXTDMA 的压缩拷贝、普通 memcpy 和中断在
 qtest `[19b]`（56x）与 `[19e]`（58x 的映射和 IRQ 接线）；58x 每层
 `CFG.EZIP_EN` 在 qtest `[18b]`（无帧时该层必须跳过，不能回退去读 SRC）；
-ACPU 的 RAM6–9 与 mailbox 方向/掩码在 qtest `[19f]`/`[19g]`，第二颗核起跑、
-EPIC IRQ 62 和 mailbox IRQ 78 进它的 NVIC 在 verify `[8c]`。
-这些检查都做过变异验证。`[19]` 仍等默认双核 watch 的端到端验证。
+ACPU 的 RAM6–9 与 mailbox 方向/掩码在 qtest `[19f]`/`[19g]`，EZIP 的
+两条中断线在 `[19h]`；第二颗核起跑、EPIC IRQ 62、EZIP IRQ 89 和 mailbox
+IRQ 78 进它的 NVIC 在 verify `[8c]`。这些检查都做过变异验证。`[19]` 仍未
+加入 `verify-sifli.sh`。
 
 ## 新会话怎么开始
 

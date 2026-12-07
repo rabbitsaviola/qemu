@@ -1764,11 +1764,16 @@ msh />
   IRQ 78。ITR 置 ISR、ICR 清 ISR、MISR=ISR&IER；ISR 硬件维护。
 - EPIC 的 EOF 中断分叉出第二个输出，接 ACPU 的 IRQ 62；ACPU 等的是它自己
   提交的 render list。
+- EZIP 的中断同样分叉到 ACPU（IRQ 89）。带 co-engine 的 render list 在 EPIC
+  完成回调里看到 `coeng_state` 非零就直接返回，真正收尾和释放信号量要等
+  EZIP 的完成中断；这条线只到 HCPU 时，ACPU 会在 `wait_hw_done()` 里等一个
+  永远不来的信号量，双核 watch 停在 `acpu_run_task` 超时。
 
-验收分三层：qtest `[19f]` 查 RAM6-9 窗口、`[19g]` 查 mailbox 方向和掩码；
-verify `[8c]` 用 TCG 让 HCPU 释放 ACPU，ACPU 起跑后由 EPIC 的 IRQ 62 和
-mailbox 的 C3→IRQ 78 各写一个魔数，再用 C4 回执到 HCPU 的 IRQ 78；双核
-watch 的端到端还没有跑。设计细节和未决问题见
+验收分三层：qtest `[19f]` 查 RAM6-9 窗口、`[19g]` 查 mailbox 方向和掩码、
+`[19h]` 查 EZIP 的两条中断线；verify `[8c]` 用 TCG 让 HCPU 释放 ACPU，
+ACPU 起跑后由 EPIC 的 IRQ 62、EZIP 的 IRQ 89 和 mailbox 的 C3→IRQ 78 各写
+一个魔数，再用 C4 回执到 HCPU 的 IRQ 78。双核 watch 的端到端已经跑通
+（`Trans-anim finish`，截图与单核 58x 逐像素一致）。设计细节和未决问题见
 `notes/sf32lb58x-acpu-design.md`。
 
 ---

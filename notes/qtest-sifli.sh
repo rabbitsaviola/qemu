@@ -2817,6 +2817,51 @@ check 0x0 "C3 IER 为 0 时 MISR 不置"
 check_mask 0x400000 0x0 "C3 只到 ACPU，不拉 HCPU 的线"
 check 0x2 "C3 IER 置位后 MISR 读回 ISR"
 check_mask 0x400000 0x0 "置掩码后 C3 仍不拉 HCPU 的线"
+
+echo
+echo "[19h] 58x EZIP：中断同时拉 HCPU 与 ACPU 两条线"
+# ACPU 执行带 EZIP co-engine 的 render list 时，EPIC 的完成回调把收尾留给
+# EZIP 中断；这条线只到 HCPU 的话，双核 watch 会停在 acpu_run_task。
+# 用一个读不到源数据的任务制造完成中断：INT_EN 打开后，START 解码失败也会
+# 置 INT_STA/INT_MASK 并出线（hw/display/sifli-ezip.c 的 ezip_complete）；
+# 清掉 INT_MASK 后 armed 归零，两条线都要落下，不能只查 raise。
+# sysbus-irq 这个 GPIO 列表里 0 是 HCPU 那条、1 是 ACPU 那条。
+out=$(printf '%s\n' \
+    'irq_intercept_out /machine/ezip sysbus-irq' \
+    'writel 0x40006020 0x00000001' \
+    'writel 0x40006004 0xfffffff0' \
+    'writel 0x40006000 0x00000001' \
+    'readl 0x40006024' \
+    'readl 0x40006028' \
+    'writel 0x40006028 0x00000001' \
+    'readl 0x40006028' \
+  | qtest_run "$QTEST_TIMEOUT" sf32lb58x -display none -serial none \
+        -accel qtest)
+vals=$(echo "$out" | grep '^OK 0x')
+i=0
+check 0x1 "解码失败也置 INT_STA"
+check 0x1 "解码失败也置 INT_MASK"
+check 0x0 "清掩码后 INT_MASK 为 0"
+n=0
+for what in "EZIP 中断拉到 HCPU（线 0）" "EZIP 中断拉到 ACPU（线 1）"; do
+    if echo "$out" | grep -q "^IRQ raise $n\$"; then
+        printf '  [PASS] %-40s = raise\n' "$what"
+    else
+        printf '  [FAIL] %-40s 期望 raise，实际没有\n' "$what"
+        FAILED=$((FAILED + 1))
+    fi
+    n=$((n + 1))
+done
+n=0
+for what in "EZIP 中断从 HCPU 落下（线 0）" "EZIP 中断从 ACPU 落下（线 1）"; do
+    if echo "$out" | grep -q "^IRQ lower $n\$"; then
+        printf '  [PASS] %-40s = lower\n' "$what"
+    else
+        printf '  [FAIL] %-40s 期望 lower，实际没有\n' "$what"
+        FAILED=$((FAILED + 1))
+    fi
+    n=$((n + 1))
+done
 }
 
 case "$SERIES" in

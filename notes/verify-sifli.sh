@@ -870,14 +870,16 @@ fi
 echo
 
 echo "[8c] 58x ACPU：第二颗 M33 从 RAM6 取向量并执行"
-# [19f]/[19g] 只证明 RAM6-9 和 mailbox 的寄存器语义；它们不证明 machine 真的
-# 创建了第二颗核、RSTR2.ACPU 的释放路径接上了、核会从 0x20200000 取向量。
+# [19f]/[19g]/[19h] 只证明 RAM6-9、mailbox 和 EZIP 的寄存器/连线语义；它们
+# 不证明 machine 真的创建了第二颗核、RSTR2.ACPU 的释放路径接上了、核会从
+# 0x20200000 取向量。
 # 这里让 HCPU 跑一段桩代码：写 RSTR2.ACPU=1，在 hold 和 release 之间把 ACPU
 # 的向量表写进 RAM6 起点（和 bootloader 重启后拷镜像的顺序一致），再清 0
-# 释放；等 ACPU 的就绪标志后，触发一次 EPIC EOF 和 mailbox C3。ACPU 的复位
-# 代码打开 IRQ 62/78 后写就绪标志并自旋，两个 handler 各写一个魔数；IRQ 78
-# 的 handler 再用 C4 回一条，HCPU 自己的 IRQ 78 handler 写回执。四个字都对，
-# 才说明第二颗核真的起跑、EPIC 分叉和 mailbox 两个方向都经过真实 NVIC。
+# 释放；等 ACPU 的就绪标志后，触发一次 EPIC EOF、EZIP 完成和 mailbox C3。
+# ACPU 的复位代码先写就绪标志，再打开 IRQ 62/78/89 并自旋，三个 handler 各
+# 写一个魔数；IRQ 78 的 handler 再用 C4 回一条，HCPU 自己的 IRQ 78 handler
+# 写回执。五个字都对，才说明第二颗核真的起跑、EPIC/EZIP 分叉和 mailbox 两个
+# 方向都经过真实 NVIC。EZIP 那一路是双核 watch 的 co-engine 完成路径。
 #
 # 两颗核都用 -device loader 直接装入，绕开 bootloader。HCPU 的向量表在
 # exec-base（默认 PSRAM 0x60000000），和 -kernel 的落点一致。
@@ -933,16 +935,17 @@ def build(start, insns, lits):
 # 这样"release 时 cpu_reset() 重读向量表"才真的被验到；若向量表也交给
 # -device loader，开机复位会提前读到它，删掉 release 里的 cpu_reset() 测试
 # 也照样过。代码从 0x20200200 开始；复位后先置就绪标志 1，再在 NVIC 打开
-# IRQ 62 (EPIC) 和 IRQ 78 (mailbox)，然后自旋。两个 handler 各写一个魔数；
-# IRQ 62 的 handler 把 EPIC EOF_IRQ 的状态位一起写 1 清，否则电平中断一直重入。
+# IRQ 62 (EPIC)、IRQ 78 (mailbox) 和 IRQ 89 (EZIP)，然后自旋。三个 handler
+# 各写一个魔数；IRQ 62 的 handler 把 EPIC EOF_IRQ 的状态位一起写 1 清，否则
+# 电平中断一直重入。
 acpu = bytearray(0x100)
 
 reset = build(0x20200200, [
     ('ldr', 0, 0), ('movs', 1, 1), ('str', 0, 1),      # ready = 1
     ('ldr', 0, 1), ('ldr', 1, 2), ('str', 0, 1),       # ISER1: IRQ 62
-    ('ldr', 0, 3), ('ldr', 1, 4), ('str', 0, 1),       # ISER2: IRQ 78
+    ('ldr', 0, 3), ('ldr', 1, 4), ('str', 0, 1),       # ISER2: IRQ 78/89
     ('b',),
-], [0x20201000, 0xE000E104, 0x40000000, 0xE000E108, 0x4000])
+], [0x20201000, 0xE000E104, 0x40000000, 0xE000E108, 0x02004000])
 acpu[0x00:0x00 + len(reset)] = reset
 
 h62 = build(0x20200240, [
@@ -961,10 +964,19 @@ h78 = build(0x20200280, [
 ], [0x20201008, 0x78, 0x40002038, 0x4000204c, 1, 0x40002048])
 acpu[0x80:0x80 + len(h78)] = h78
 
+h89 = build(0x202002c0, [
+    ('ldr', 0, 0), ('ldr', 1, 1), ('str', 0, 1),       # magic59
+    ('ldr', 0, 2), ('movs', 1, 1), ('str', 0, 1),      # clear INT_STA
+    ('ldr', 0, 3), ('movs', 1, 1), ('str', 0, 1),      # clear INT_MASK
+    ('bx',),
+], [0x20201010, 0x59, 0x40006024, 0x40006028])
+acpu[0xc0:0xc0 + len(h89)] = h89
+
 # HCPU: 先打开自己的 IRQ 78，按 ResetACPU/ReleaseACPU 的顺序写 RSTR2。
 # hold 之后、release 之前把 ACPU 的向量表写进 RAM6（SP、Reset、IRQ 62、
-# IRQ 78 四个入口），这样只有 release 时重新取向量，ACPU 才能跑到
-# 0x20200200 的代码。之后轮询就绪标志，再触发 EPIC EOF 和 mailbox C3。
+# IRQ 78、IRQ 89 五个入口），这样只有 release 时重新取向量，ACPU 才能跑到
+# 0x20200200 的代码。之后轮询就绪标志，再触发 EPIC EOF、EZIP 完成和
+# mailbox C3。
 # ACPU 的 IRQ 78 handler 清掉 C3 后再用 C4 回一条，HCPU 的 IRQ 78 handler
 # 写 0x4e 并清 C4——两个方向都经过真实 NVIC，就不只是 ISRPENDING 了。
 hcpu = bytearray(0x1c0)
@@ -978,6 +990,7 @@ hbuild = build(0x60000008, [
     ('ldr', 0, 6), ('ldr', 1, 7), ('str', 0, 1),       # 0x20200004 = Reset
     ('ldr', 0, 8), ('ldr', 1, 9), ('str', 0, 1),       # IRQ 62 vector
     ('ldr', 0, 10), ('ldr', 1, 11), ('str', 0, 1),     # IRQ 78 vector
+    ('ldr', 0, 26), ('ldr', 1, 27), ('str', 0, 1),     # IRQ 89 vector
     ('ldr', 0, 12), ('movs', 1, 0), ('str', 0, 1),     # release
     ('ldr', 0, 13),
     ('ldrr', 2, 0), ('cmp0', 2), ('raw', 0xD0FC),      # wait for ready
@@ -986,13 +999,17 @@ hbuild = build(0x60000008, [
     ('ldr', 0, 18), ('movs', 1, 1), ('str', 0, 1),     # START -> EOF
     ('ldr', 0, 19), ('ldr', 1, 20), ('str', 0, 1),     # mailbox C3 ITR
     ('ldr', 0, 21), ('str', 0, 1),                     # mailbox C3 IER
+    ('ldr', 0, 22), ('movs', 1, 1), ('str', 0, 1),     # EZIP INT_EN
+    ('ldr', 0, 23), ('ldr', 1, 24), ('str', 0, 1),     # EZIP SRC_ADDR
+    ('ldr', 0, 25), ('movs', 1, 1), ('str', 0, 1),     # EZIP START -> IRQ 89
     ('b',),
 ], [0xE000E108, 0x4000, 0x40000004, 0x80000000,
     0x20200000, 0x20280000, 0x20200004, 0x20200201,
     0x20200138, 0x20200241, 0x20200178, 0x20200281,
     0x40000004, 0x20201000, 0x4000700c, 1,
     0x400070dc, 0x20001000, 0x40007000, 0x40002034,
-    2, 0x40002030])
+    2, 0x40002030, 0x40006020, 0x40006004, 0xfffffff0,
+    0x40006000, 0x202001a4, 0x202002c1])
 hcpu[0x08:0x08 + len(hbuild)] = hbuild
 
 hirq = build(0x60000100, [
@@ -1025,7 +1042,7 @@ PY
 
     printf 'cont\n' | timeout 10 nc -U -q 1 "$sock" >/dev/null 2>&1
     sleep 0.6
-    printf 'stop\nxp /1xw 0x20201000\nxp /1xw 0x20201004\nxp /1xw 0x20201008\nxp /1xw 0x2020100c\n' \
+    printf 'stop\nxp /1xw 0x20201000\nxp /1xw 0x20201004\nxp /1xw 0x20201008\nxp /1xw 0x2020100c\nxp /1xw 0x20201010\n' \
         | timeout 10 nc -U -q 1 "$sock" > "$mon" 2>&1
 
     kill "$qpid" 2>/dev/null
@@ -1035,10 +1052,11 @@ PY
     if grep -q '20201000: 0x00000001' "$mon" && \
        grep -q '20201004: 0x00000062' "$mon" && \
        grep -q '20201008: 0x00000078' "$mon" && \
-       grep -q '2020100c: 0x0000004e' "$mon"; then
-        pass "ACPU 起跑，EPIC IRQ 62 和 mailbox 两个方向都经过真实 NVIC"
+       grep -q '2020100c: 0x0000004e' "$mon" && \
+       grep -q '20201010: 0x00000059' "$mon"; then
+        pass "ACPU 起跑，EPIC IRQ 62、EZIP IRQ 89 和 mailbox 两个方向都经过真实 NVIC"
     else
-        fail "ACPU 没有跑完整：期望 1、IRQ 62 的 0x62、IRQ 78 的 0x78、回执 0x4e"
+        fail "ACPU 没有跑完整：期望 1、IRQ 62 的 0x62、IRQ 78 的 0x78、回执 0x4e、EZIP 的 0x59"
         sed 's/^/         /' "$mon" | tail -6
         sed 's/^/         /' "$log" | tail -6
     fi

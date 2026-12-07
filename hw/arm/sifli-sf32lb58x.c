@@ -815,6 +815,14 @@ static void sifli_sf32lb58x_init(MachineState *machine)
         sysbus_mmio_map(SYS_BUS_DEVICE(ezip), 0, SF32LB58X_EZIP1_BASE);
         sysbus_connect_irq(SYS_BUS_DEVICE(ezip), 0,
                            qdev_get_gpio_in(armv7m, SF32LB58X_IRQ_EZIP));
+        /*
+         * A render list that uses the EZIP co-engine completes on the EZIP
+         * interrupt, and in dual-core mode the ACPU is the one running that
+         * list.
+         */
+        sysbus_connect_irq(SYS_BUS_DEVICE(ezip), 1,
+                           qdev_get_gpio_in(DEVICE(&s->acpu),
+                                            SF32LB58X_IRQ_EZIP));
     }
 
     /*
