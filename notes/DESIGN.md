@@ -2786,7 +2786,7 @@ EOF/DPIL bit order of `DPI_EN`.
   written value. `HAL_RCC_Reset_DMAC2_and_MPI5` (`bf0_hal_rcc.c:2496`) waits
   for a bit to become non-zero while its loop body clears that bit; a
   read-as-zero register turns this into an infinite loop.
-- The DWT and refclk comments at `sifli-sf32lb52x.c:281-313` and `:252-276`
+- The DWT and refclk comments at `sifli-sf32lb52x.c:414-433` and `:399-408`
   record traps that were hit (DWT must be at priority 0 to beat
   `nvic-default`'s -1; an unconnected `refclk` is not neutral). Copy them with
   the code.
@@ -2843,7 +2843,8 @@ selector and a verify item; do not start a second script.
 | Series | qtest selector | verify items | Firmware (env var) |
 |---|---|---|---|
 | 52x | `52x` | [1]–[11], [14] | `sf32lb52-lcd_a128r16_hcpu` (`SIFLI_REAL_FW`, `SIFLI_EPIC_FW`) |
-| 56x | `56x` | [12] ramless, [13] tick paths | `sf32lb56-lcd_n16r12n1_hcpu` (`SIFLI_EPIC56_FW`) |
+| 56x | `56x` | [12] ramless | `sf32lb56-lcd_n16r12n1_hcpu` (`SIFLI_EPIC56_FW`) |
+| 56x | `56x` | [13] tick paths | `SIFLI_TICK56_FW_HCLK` / `SIFLI_TICK56_FW_REFCLK` |
 | 57x | `57x` | [15] QSPI, [17] EPD | `sf32lb57-dpi-hdk_n16r8_qspi_hcpu` (`SIFLI_EPIC57_FW`), `..._epd_hcpu` (`SIFLI_EPD57_FW`) |
 | 58x | `58x` | [8c] ACPU, [16] QSPI, [18] DSI; exec-base in [2] | `sf32lb58-lcd_n16r32n1_qspi_hcpu` (`SIFLI_EPIC58_FW`), `..._dsi_hcpu` (`SIFLI_DSI58_FW`) |
 
@@ -2851,13 +2852,14 @@ Build commands and expected markers:
 
 **56x** — `scons --board=sf32lb56-lcd_n16r12n1_hcpu` in
 `example/hal/epic/project` (or `example/rt_device/gpu/single_mode/project`).
-Under
-`-M sf32lb56x -kernel main.elf -device sifli-lcd-panel` the firmware reaches a
-serial `msh />`; the ramless scenario draws 1024×600 and the four sample points
-checked by verify item [12]. The model builds 8MB of PSRAM even though the
-board carries 12MB (MPI1 8 + MPI2 4), because the firmware's `PSRAM_SIZE` is
-8MB. `n16r12n1`'s MPI3 is NOR, so code XIPs directly at 0x1400_0000; the NAND
-board `a128r12n1` would need a NAND model and an exec remap.
+Under `-M sf32lb56x -kernel main.elf` (no `-device`: the panel is ramless DPI),
+serial shows `EPIC blend succeeded` and `draw_rect_async called`; the screendump
+is 1024×600, and verify item [12] checks the four sample points. Item [13] is
+separate: it boots the tick-path `hello_world` images and waits for `msh />`.
+The model builds 8MB of PSRAM even though the board carries 12MB (MPI1 8 +
+MPI2 4), because the firmware's `PSRAM_SIZE` is 8MB. `n16r12n1`'s MPI3 is NOR,
+so code XIPs directly at 0x1400_0000; the NAND board `a128r12n1` would need a
+NAND model and an exec remap.
 
 **57x QSPI** — `scons --board=sf32lb57-dpi-hdk_n16r8_qspi_hcpu -j8` in
 `example/hal/epic/project`. Under
