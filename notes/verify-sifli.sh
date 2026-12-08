@@ -10,6 +10,12 @@
 # Environment overrides:
 #   SIFLI_QEMU_SRC    source tree (defaults to the repository holding this script)
 #   SIFLI_QEMU_BUILD  build directory (defaults to ~/build-sifli)
+#   SIFLI_VERIFY_SCOPE     all (default) or no-firmware, which skips items 9-19
+#   SIFLI_VERIFY_BINARIES  binaries items 1-2 expect
+#                          (default: qemu-system-arm qemu-system-aarch64)
+#   SIFLI_VERIFY_BASE      first commit NOT checked by item 5; when unset only
+#                          SIFLI_VERIFY_HEAD is checked
+#   SIFLI_VERIFY_HEAD      last commit checked by item 5 (default HEAD)
 #   SIFLI_REAL_FW     real-board firmware; pass "-" to skip that item
 #   SIFLI_N16R8_FW    n16r8 firmware (code in MPI2 NOR); pass "-" to skip
 #   SIFLI_EZIP_FW     example firmware; pass "-" to skip that item
@@ -33,6 +39,13 @@ set -u
 
 SRC=${SIFLI_QEMU_SRC:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
 BUILD=${SIFLI_QEMU_BUILD:-$HOME/build-sifli}
+SCOPE=${SIFLI_VERIFY_SCOPE:-all}
+BINARIES=${SIFLI_VERIFY_BINARIES:-qemu-system-arm qemu-system-aarch64}
+
+case "$SCOPE" in
+    all|no-firmware) ;;
+    *) echo "SIFLI_VERIFY_SCOPE must be all or no-firmware" >&2; exit 2 ;;
+esac
 
 FAILED=0
 pass() { echo "  [PASS] $*"; }
@@ -46,7 +59,10 @@ echo
 
 # ---------------------------------------------------------------- 1. binaries
 echo "[1] build artifacts"
-for bin in qemu-system-arm qemu-system-aarch64; do
+if [ -z "$BINARIES" ]; then
+    fail "SIFLI_VERIFY_BINARIES is empty"
+fi
+for bin in $BINARIES; do
     if [ -x "$BUILD/$bin" ]; then
         pass "$bin"
     else
@@ -55,11 +71,11 @@ for bin in qemu-system-arm qemu-system-aarch64; do
 done
 echo
 
-# -------------------------------------------- 2. machine visibility (both binaries)
+# -------------------------------------------- 2. machine visibility (each binary)
 # A missing interface declaration makes the machine vanish silently from -M help
-# (the build does not fail), so both binaries must be checked.
-echo "[2] machine visibility -- both binaries must list it"
-for bin in qemu-system-arm qemu-system-aarch64; do
+# (the build does not fail), so every configured binary must be checked.
+echo "[2] machine visibility -- every binary must list it"
+for bin in $BINARIES; do
     [ -x "$BUILD/$bin" ] || { skip "$bin is missing"; continue; }
     for m in sf32lb52x sf32lb56x sf32lb57x sf32lb58x; do
         if "$BUILD/$bin" -M help 2>&1 | grep -q "^$m"; then
@@ -401,19 +417,51 @@ fi
 echo
 
 # ----------------------------------------------------------- 5. commit integrity
+# Every commit that will land must be signed off. A rebase-only PR has no merge
+# commit of its own, so checking HEAD alone would miss an unsigned commit below
+# it; with a base, walk the whole range.
 echo "[5] commit integrity"
 if [ -e "$SRC/.git" ]; then
-    last=$(cd "$SRC" && git log -1 --format=%B)
-    author=$(cd "$SRC" && git log -1 --format='%an <%ae>')
-    sob=$(echo "$last" | grep -m1 '^Signed-off-by:' | sed 's/^Signed-off-by: *//')
-    if [ -z "$sob" ]; then
-        fail "the latest commit has no Signed-off-by (CI's check-dco will fail)"
-    elif [ "$sob" = "$author" ]; then
-        pass "Signed-off-by matches the author ($author)"
+    base=${SIFLI_VERIFY_BASE:-}
+    head=${SIFLI_VERIFY_HEAD:-HEAD}
+    commits=""
+    if ! (cd "$SRC" && git rev-parse --verify "$head^{commit}" >/dev/null 2>&1); then
+        fail "$head is not a commit"
+    elif [ -n "$base" ] && [ "$base" != "0000000000000000000000000000000000000000" ]; then
+        # A force push makes the base unreachable from the pushed ref, so the
+        # object may not be in the clone at all; check what can be checked.
+        if ! (cd "$SRC" && git rev-parse --verify "$base^{commit}" >/dev/null 2>&1); then
+            echo "  [note] base $base is not in this clone (force push?); checking $head only"
+            commits=$(cd "$SRC" && git rev-parse "$head^{commit}")
+        else
+            commits=$(cd "$SRC" && git rev-list --no-merges --reverse "$base..$head")
+            if [ -z "$commits" ]; then
+                skip "no non-merge commits in $base..$head"
+            fi
+        fi
     else
-        fail "Signed-off-by does not match the author"
-        echo "         author: $author"
-        echo "         sob   : $sob"
+        commits=$(cd "$SRC" && git rev-parse "$head^{commit}")
+    fi
+    checked=0
+    bad=0
+    for c in $commits; do
+        short=$(cd "$SRC" && git rev-parse --short "$c")
+        author=$(cd "$SRC" && git log -1 --format='%an <%ae>' "$c")
+        sob=$(cd "$SRC" && git log -1 --format=%B "$c" | sed -n 's/^Signed-off-by: *//p')
+        if [ -z "$sob" ]; then
+            fail "$short has no Signed-off-by"
+            bad=$((bad + 1))
+        elif printf '%s\n' "$sob" | grep -qxF "$author"; then
+            checked=$((checked + 1))
+        else
+            fail "$short: Signed-off-by does not match the author"
+            echo "         author: $author"
+            echo "         sob   : $(echo "$sob" | tr '\n' ' ')"
+            bad=$((bad + 1))
+        fi
+    done
+    if [ "$bad" -eq 0 ] && [ "$checked" -gt 0 ]; then
+        pass "$checked commit(s) carry a matching Signed-off-by"
     fi
 else
     skip "not a git repository"
@@ -1108,6 +1156,10 @@ PY
 fi
 echo
 
+if [ "$SCOPE" != "all" ]; then
+    echo "[9]-[19] skipped: SIFLI_VERIFY_SCOPE=$SCOPE"
+    echo
+else
 # ------------------------------------------------------- 9. real-board firmware
 # This item is the real acceptance.
 #
@@ -2382,6 +2434,7 @@ else
     fi
 fi
 echo
+fi
 # ------------------------------------------------------------------- result
 if [ "$FAILED" -eq 0 ]; then
     echo "all passed."

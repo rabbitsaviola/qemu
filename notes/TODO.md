@@ -63,9 +63,10 @@ for later.
 - [ ] **real-board acceptance items silently SKIP without the SDK**
   ([SKIPPED], structural risk)
   verify's [12]/[13] and qtest's ezip items print `[SKIP]` and still exit 0 when
-  assets are missing; CI only runs `qtest-sifli.sh`. "All green" on a bare
-  checkout is not real-board acceptance; consider adding SDK assets to CI, or
-  treating SKIP as failure in acceptance runs.
+  assets are missing; CI runs verify's no-firmware scope, where [12]/[13] never
+  run and qtest's ezip items still SKIP. "All green" on a bare checkout is not
+  real-board acceptance; consider adding SDK assets to CI, or treating SKIP as
+  failure in acceptance runs.
 
 ## Process/structure
 

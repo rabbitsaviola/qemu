@@ -1102,10 +1102,37 @@ RGB565); the decompression channel is covered by `[8b]`'s blended frame.
 Each item above is a check in `notes/verify-sifli.sh`:
 
 ```bash
-bash notes/verify-sifli.sh                       # default firmware
+bash notes/verify-sifli.sh                       # all 22 items, default firmware
+SIFLI_VERIFY_SCOPE=no-firmware bash notes/verify-sifli.sh   # items 1-8c only
 SIFLI_REAL_FW=/path/to/main.elf bash notes/verify-sifli.sh   # different firmware
-SIFLI_REAL_FW=- bash notes/verify-sifli.sh       # skip the firmware item
+SIFLI_REAL_FW=- bash notes/verify-sifli.sh       # skip item 9
 ```
+
+`SIFLI_VERIFY_SCOPE` is `all` (default) or `no-firmware`. The second runs only
+the ten items that need no SDK. That is what lets CI check the artifact the
+same job just built; a local run still points `SIFLI_QEMU_BUILD` at
+`~/build-sifli`, as the Do-not above requires. The subset is not a substitute
+for the full run — items 9–19 are the acceptance items.
+
+`SIFLI_VERIFY_BINARIES` (default `qemu-system-arm qemu-system-aarch64`) lists
+the binaries items 1 and 2 look for. The distributable carries only the 32-bit
+target, so CI sets it to `qemu-system-arm`; a source-tree build should run both.
+
+Item 5 checks `Signed-off-by` against the author. With no base it checks only
+`HEAD`; with a range it checks every non-merge commit in it, which is what a
+multi-commit PR needs:
+
+```bash
+SIFLI_VERIFY_BASE=origin/sifli-10.2 SIFLI_VERIFY_HEAD=HEAD \
+    bash notes/verify-sifli.sh
+```
+
+CI passes the PR's real base and head SHAs, so a rebase-only PR (no merge
+commit of its own) still has every commit that will land checked. A base of all
+zeros — the first push of a branch — falls back to the head commit, and so does
+a base no longer in the clone (a force push); the script prints a note for the
+latter. A range holding only merge commits SKIPs, since there is nothing to
+sign off.
 
 Items 10 and 11 each need one example firmware; if the path is wrong, override
 with `SIFLI_EZIP_FW=` / `SIFLI_EPIC_FW=` (`SIFLI_EZIP_TOOL=` names the host's
@@ -1122,9 +1149,9 @@ lvgl/watch firmware images, overridden with `SIFLI_WATCH52_FW` / `...56...` /
 with `SIFLI_WATCH58_ACPU_FW=`). A missing firmware or tool SKIPs the whole item
 rather than pretending success; `[19]` is the only item that SKIPs per series.
 
-`verify-sifli.sh` stops at real-board firmware. The model itself has two more
-scripts, with the same convention (exit 0 when all pass; missing assets `[SKIP]`
-is not a failure):
+`verify-sifli.sh` is the umbrella: items 1–8c are model and build checks, items
+9–19 are real-board firmware. Two more scripts specialise, with the same
+convention (exit 0 when all pass; missing assets `[SKIP]` is not a failure):
 
 | Script | Sections | What it covers |
 |---|---|---|
@@ -1150,20 +1177,29 @@ reply per command sent", and once all replies are in it SIGKILLs the process
 `SIFLI_QTEST_TOOL_TIMEOUT` (default 1/30 seconds) are only the backstop for a
 hung model; do not change them back to 30/90 seconds.
 
-Twenty-two checks, exit code 0 when all pass, directly usable in CI:
+Twenty-two checks, exit code 0 when all pass, directly usable in CI. Ten need
+nothing but the build; the other twelve need SDK-built firmware. That line is
+what `SIFLI_VERIFY_SCOPE` selects between (§3).
+
+**Items 1–8c — no firmware:**
 
 | # | Check | Nature |
 |---|---|---|
-| 1 | both binaries built | |
-| 2 | `-M help` shows sf32lb52x, sf32lb56x, sf32lb57x and sf32lb58x in both binaries; 56x rejects `flash-base=0x10000000`; 52x rejects a flash outside MPI1 combined with `mpi1-psram=off`, flash pushing into MPI1, the SBUS alias pushing into PSRAM, and a base outside PSRAM's CBUS view, and verifies MPI2 NOR and MPI1 PSRAM mapping together; 57x rejects a `flash-base` pushing into either PSRAM; 58x rejects an `exec-base` outside PSRAM1 and a flash overlapping either PSRAM view, verifies `-kernel` reads the same data through both views, and pins I2C4's IRQ=115 against the SDK | |
+| 1 | the configured binaries are built (`SIFLI_VERIFY_BINARIES`, both by default) | |
+| 2 | `-M help` shows sf32lb52x, sf32lb56x, sf32lb57x and sf32lb58x in every configured binary; 56x rejects `flash-base=0x10000000`; 52x rejects a flash outside MPI1 combined with `mpi1-psram=off`, flash pushing into MPI1, the SBUS alias pushing into PSRAM, and a base outside PSRAM's CBUS view, and verifies MPI2 NOR and MPI1 PSRAM mapping together; 57x rejects a `flash-base` pushing into either PSRAM; 58x rejects an `exec-base` outside PSRAM1 and a flash overlapping either PSRAM view, verifies `-kernel` reads the same data through both views, and pins I2C4's IRQ=115 against the SDK | |
 | 3 | checkpatch 0 errors 0 warnings | |
 | 4 | working tree line endings are LF (not CRLF) | |
-| 5 | commits carry Signed-off-by matching the author | |
+| 5 | every commit in `SIFLI_VERIFY_BASE..SIFLI_VERIFY_HEAD` carries a `Signed-off-by` matching its author (the head commit alone when no base is given) | |
 | 6 | peripheral regions are all mapped and registers read back correctly | structural |
 | 7 | peripheral write paths (qtest, grouped by series) | structural |
 | 8 | the picture really goes out (write framebuffer + decode screendump pixels) | structural |
 | 8b | 56x/58x compressed layers (LAYER0_DECOMP) decode to the right colours | structural |
 | 8c | 58x ACPU starts from RAM6; EPIC, EZIP and mailbox interrupts enter its NVIC | structural |
+
+**Items 9–19 — SDK firmware:**
+
+| # | Check | Nature |
+|---|---|---|
 | **9** | **real-board firmware reaches `main()` and the msh prompt** | **true acceptance** |
 | **9b** | **n16r8 firmware (code in MPI2 NOR) likewise reaches `main()` and msh** | **true acceptance** |
 | 10 | the EZIP example's four decodes match the assets byte for byte | result correctness |
@@ -1551,3 +1587,35 @@ What must be verified is the **references**, not the **behaviour**:
 | Windows | whether every DLL resolved from `/mingw64` sits next to the exe | `build-dist.sh` |
 
 Either failing exits 1.
+
+### 6.5 What CI runs
+
+CI is a build gate, not the acceptance run. Per platform:
+
+| Job | Steps | What it proves |
+|---|---|---|
+| linux-x86_64 | `build-dist.sh`, smoke, `verify-sifli.sh` with `SIFLI_VERIFY_SCOPE=no-firmware` against `dist/bin` | the build, that the machines are registered, and items 1–8c incl. qtest and the DCO range |
+| macos-arm64 | `build-dist.sh`, smoke | the build and that the machines are registered |
+| windows-x86_64 | `build-dist.sh`, smoke | the build and that the machines are registered |
+
+The smoke test is `--version` plus `-M help` against all four machines: it shows
+the artifact starts (its libraries resolve) and carries the SiFli machines. It
+does not exercise a model; on Linux the verify step does.
+
+The Linux job needs `netcat-openbsd` for items 8/8b/8c (they drive QEMU through
+`nc -U` on the monitor socket) and `fetch-depth: 0` for item 5 (the DCO range
+check walks every commit, so a shallow clone has nothing to walk). Without the
+former those three items SKIP, which would let the structural pixel checks
+disappear silently.
+
+The step also asserts the scope boundary itself: the log must contain `[8c]`
+and the `[9]-[19] skipped` line, and must not contain `[19]`. Every firmware
+item SKIPs on a runner without the SDK, so without those markers a moved `fi`
+or an inverted condition would still exit 0.
+
+Items 9–19 and `notes/realboard/run.sh` are **not** in CI: they need the SDK,
+the four boards' firmware images and several minutes per item, none of which
+belongs on a hosted runner. They are run locally before a release and are what
+the acceptance decision rests on. macOS and Windows run no model test at all —
+their job is to catch platform breakage in the build, and model behaviour does
+not vary by host.

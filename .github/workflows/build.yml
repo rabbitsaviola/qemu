@@ -20,9 +20,12 @@ jobs:
           - name: linux-x86_64
             runner: ubuntu-22.04
             os: linux
+            # Full history for the DCO range check in verify-sifli.sh.
+            fetch_depth: 0
           - name: macos-arm64
             runner: macos-latest
             os: macos
+            fetch_depth: 1
             # Without this, clang targets whatever macOS the runner happens to
             # be and the floor moves whenever GitHub updates macos-latest.
             # 11.0 is the oldest macOS that runs on Apple silicon.
@@ -30,17 +33,26 @@ jobs:
           - name: windows-x86_64
             runner: windows-latest
             os: windows
+            fetch_depth: 1
 
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          # The DCO range check in notes/verify-sifli.sh walks every commit
+          # that will land, so the Linux job needs the history. The other two
+          # jobs run no such check; a full fetch there would only cost time.
+          fetch-depth: ${{ matrix.fetch_depth }}
 
       - name: Install dependencies (Linux)
         if: matrix.os == 'linux'
         run: |
           sudo apt-get update
+          # netcat-openbsd provides nc -U, which verify items 8/8b/8c use to
+          # drive QEMU's monitor socket. Without it those items SKIP.
           sudo apt-get install -y \
             build-essential ninja-build pkg-config python3-venv \
+            netcat-openbsd \
             libglib2.0-dev libpixman-1-dev libsdl2-dev
 
       - name: Install dependencies (macOS)
@@ -114,31 +126,47 @@ jobs:
         if: matrix.os != 'windows'
         run: |
           ./dist/bin/qemu-system-arm --version
-          ./dist/bin/qemu-system-arm -M help | grep -q '^sf32lb52x'
+          for m in sf32lb52x sf32lb56x sf32lb57x sf32lb58x; do
+            ./dist/bin/qemu-system-arm -M help | grep -q "^$m"
+          done
 
       - name: Smoke test (Windows)
         if: matrix.os == 'windows'
         shell: msys2 {0}
         run: |
           ./dist/bin/qemu-system-arm.exe --version
-          ./dist/bin/qemu-system-arm.exe -M help | grep -q '^sf32lb52x'
+          for m in sf32lb52x sf32lb56x sf32lb57x sf32lb58x; do
+            ./dist/bin/qemu-system-arm.exe -M help | grep -q "^$m"
+          done
 
-      # Everything above tests the build; nothing tests the models. The
-      # peripheral models are the whole point of this tree, and the smoke test
-      # only shows the machine is registered. notes/qtest-sifli.sh drives
-      # their register write paths through address_space -- not MMIO stores,
-      # so a device reset cannot erase what was written -- and checks what the
-      # models report back.
+      # Everything above tests the build; the smoke test only shows the machine
+      # is registered. notes/verify-sifli.sh's no-firmware scope runs the model
+      # checks: qtest write paths (item 7), the screendump pixel checks (8/8b),
+      # the 58x ACPU boot (8c), and the DCO range across the PR's commits (5).
+      # Items 9-19 need SDK-built firmware and are not run here.
       #
-      # Three of its thirty-one items want the SiFli SDK: [9] and [9d] need
-      # the ezip_linux host tool and its assets, [9b] needs a decoded frame.
-      # Those SKIP on a bare runner rather than failing, so the build stays
-      # green while the other twenty-eight gate it. Linux only: the qtests are
-      # about model behaviour, which does not vary by host, and the macOS and
-      # Windows jobs are the ones that catch platform breakage.
-      - name: SiFli qtests (Linux)
+      # The distributable carries only qemu-system-arm, so that is the one
+      # binary items 1-2 may look for. Linux only: model behaviour does not
+      # vary by host, and the macOS and Windows jobs are the ones that catch
+      # platform breakage.
+      - name: SiFli verification (Linux)
         if: matrix.os == 'linux'
-        run: SIFLI_QEMU_BUILD=dist/bin bash notes/qtest-sifli.sh
+        env:
+          SIFLI_QEMU_BUILD: dist/bin
+          SIFLI_VERIFY_SCOPE: no-firmware
+          SIFLI_VERIFY_BINARIES: qemu-system-arm
+          SIFLI_VERIFY_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          SIFLI_VERIFY_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          log=$(mktemp)
+          bash notes/verify-sifli.sh | tee "$log"
+          # The scope boundary is part of the contract. Moving the guard's
+          # closing fi up, or inverting the condition, would still exit 0
+          # because every firmware item SKIPs without the SDK; these markers
+          # make the boundary itself fail the step.
+          grep -q '^\[8c\]' "$log"
+          grep -q '^\[9\]-\[19\] skipped' "$log"
+          ! grep -q '^\[19\] real-board firmware' "$log"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
