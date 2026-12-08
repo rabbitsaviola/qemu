@@ -66,10 +66,14 @@ head_sha=$(git rev-parse HEAD 2>/dev/null || echo none)
 
 # ------------------------------------------------- 2. is there anything to review?
 # Long-lived untracked noise in this tree is not a change:
-#   .claude/                  our own configuration; changing it self-triggers endlessly
+#   .claude/settings*.json    local preferences (settings.json and
+#                             settings.local.json); not part of the change
+#                             under review
+#   .claude/.state/           review fingerprints; already gitignored, kept
+#                             here as defence
 #   subprojects/libblkio/     meson subproject cloned by hand per the .wrap
 #                             (see notes/build-and-verify.md §4 ③/⑥)
-NOISE_PATH='^(\.claude/|subprojects/libblkio/)'
+NOISE_PATH='^(\.claude/(settings(\.local)?\.json|\.state/)|subprojects/libblkio/)'
 NOISE="^(\?\?|..) ${NOISE_PATH#^}"
 dirty=$(git status --porcelain 2>/dev/null | grep -vE "$NOISE" || true)
 
@@ -154,7 +158,10 @@ shortstat=$(git diff HEAD --shortstat 2>/dev/null | sed 's/^ *//')
     echo
     echo "If this turn was only small fixes (typos, log wording, comments), skip step 2"
     echo "only; step 1 is never skipped (pre-commit, or after the fact when the hook fires"
-    echo "on an existing commit)."
+    echo "on an existing commit). Changes confined to .claude/ configuration"
+    echo "(agents, hooks, .gitignore) also skip step 2: test-verifier mutates QEMU"
+    echo "source and runs the three checks, which do not cover prompts, shell config"
+    echo "or ignore rules. Step 1 still applies."
 } >&2
 
 exit 2

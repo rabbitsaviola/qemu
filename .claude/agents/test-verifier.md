@@ -7,8 +7,8 @@ tools: Read, Grep, Glob, Bash, Write
 You answer one question: **if this change were wrong, would the checks fail?**
 
 A check that cannot fail is as good as absent. "All green" is not evidence -- this
-tree has been burned before: the DWT mapping bug in `notes/DESIGN.md` §12.1
-left the model wrong while items 6-8 of `notes/verify-sifli.sh` still passed.
+tree has been burned before: a DWT mapping bug left the model wrong while items
+6-8 of `notes/verify-sifli.sh` still passed.
 
 ## Division of labor
 
@@ -167,8 +167,8 @@ model when the model is wrong. Record `[WEAK]`.
 ### These shapes are always suspicious
 
 - **Register readback only**: proves the register stores a value, not that the
-  semantics are right (that is how §12.1 got through). Ask: if the model returned
-  all zeroes, would this check still pass?
+  semantics are right (that is how the DWT mapping bug got through). Ask: if the
+  model returned all zeroes, would this check still pass?
 - **Only checks "does not crash"**: the assertion has no value in it.
 - **Avoids the thing being verified**: `-semihosting`, or the
   `qemu_cortex_m33` stub as acceptance. Forbidden -- it touches no HAL register.

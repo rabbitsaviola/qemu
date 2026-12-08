@@ -28,7 +28,10 @@ git diff <base>..HEAD --stat               # use <base> if the main session gave
 ```
 
 The main session's prompt may name a commit range or specific files; follow it.
-Everything under `.claude/` (hooks, agents, settings) is out of scope.
+`.claude/agents/`, `.claude/hooks/` and the tracked `.claude/.gitignore` are
+in scope; `.claude/settings.json`, `.claude/settings.local.json`,
+`.claude/.state/` and `subprojects/libblkio/` are not (local preferences,
+review bookkeeping, and a third-party subproject).
 
 **Report only problems introduced by this change.** Incidentally found existing
 problems go under `[PRE-EXISTING]`, listed separately and excluded from automatic
@@ -56,7 +59,7 @@ semantics"**:
 - For a `while` loop waiting on a bit, first decide whether it is **bounded**. A
   bounded loop (for example AUDCODEC's PLL calibration halving its step and
   exiting after four rounds) needs nothing; only an unbounded loop needs a faked
-  terminal state. See §12.6.
+  terminal state.
 
 ## Step 3: look for problems in these four categories
 
@@ -79,10 +82,10 @@ semantics"**:
 
 ### B. Does the verification have falsifying power (this project's biggest trap)
 
-**Structural checks lie.** The DWT mapping bug in `notes/DESIGN.md` §12.1
-left the model wrong while items 6-8 of `notes/verify-sifli.sh` still passed.
-For every new check, ask: **if the model were wrong, would this check still
-pass?** If yes, it is as good as absent.
+**Structural checks lie.** A previous model mapped the DWT into board memory,
+so the counter read back zero while items 6-8 of `notes/verify-sifli.sh` still
+passed. For every new check, ask: **if the model were wrong, would this check
+still pass?** If yes, it is as good as absent.
 
 - Is a new peripheral covered in both `notes/qtest-sifli.sh` (write path) and
   `notes/verify-sifli.sh`?

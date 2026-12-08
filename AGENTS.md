@@ -26,9 +26,9 @@ a parallel set:
   `notes/DESIGN.md`; build or verification changes must update
   `notes/build-and-verify.md`. A new series or cross-layer feature adds its own
   section to `DESIGN.md`.
-- Every change needs a check that fails when the change is wrong: extend one of
-  the three scripts above. Code without a check is not done, and "all green"
-  is not evidence.
+- Every model, build or verification change needs a check that fails when the
+  change is wrong: extend one of the three scripts above. Code without a check
+  is not done, and "all green" is not evidence.
 - The 52x regression must pass unchanged. A new series also needs qtest plus
   real firmware; only the real-firmware items are acceptance, qtest proves the
   write path only. `notes/qtest-sifli.sh` takes a series selector
@@ -121,3 +121,8 @@ order.
 - A docs-only change may skip `test-verifier` **only**. It still needs
   `code-reviewer`, and its commands, paths and defaults still get a read: run
   or trace every example it gives.
+- A change confined to `.claude/` configuration gets `code-reviewer`;
+  `test-verifier` does not apply because there is no QEMU check to mutate. This
+  is the exception to the check rule above. A hook change is still run through
+  `bash -n` and the path cases its filter changes; that pass is manual and has
+  no stored expected output.
