@@ -35,6 +35,18 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUILD_DIR="${SCRIPT_DIR}/build"
 DIST_DIR="${SCRIPT_DIR}/dist"
 
+# Upstream's release stays in ./VERSION; this is the fork's own number, which
+# QEMU appends in parentheses in every binary's --version. Bump it to cut a
+# release, or override it for one build.
+SIFLI_VERSION="${SIFLI_VERSION:-$(cat "${SCRIPT_DIR}/SIFLI_VERSION")}"
+# The value ends up in a C string and in CI's expected banner. Strip whitespace
+# (a CRLF file would otherwise carry the CR) and reject a blank one.
+SIFLI_VERSION="$(printf '%s' "${SIFLI_VERSION}" | tr -d '[:space:]')"
+if [ -z "${SIFLI_VERSION}" ]; then
+    echo "ERROR: SIFLI_VERSION is empty" >&2
+    exit 1
+fi
+
 case "$(uname -s)" in
     Linux)                PLATFORM=linux ;;
     Darwin)               PLATFORM=macos ;;
@@ -68,6 +80,7 @@ fi
 # so the Linux branch below prints what it actually pulls in.
 CONFIGURE_ARGS=(
     --target-list=arm-softmmu
+    --with-pkgversion="sifli-qemu-${SIFLI_VERSION}"
     --python="${PYTHON}"
     --disable-docs
     --disable-tools

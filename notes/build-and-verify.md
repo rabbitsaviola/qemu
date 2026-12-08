@@ -61,6 +61,22 @@ What the script does:
 2. `configure --target-list=arm-softmmu,aarch64-softmmu ...` (skipped once configured)
 3. `ninja -j6` (see §4 trap ⑤)
 
+Both build scripts pass `--with-pkgversion=sifli-qemu-$(cat SIFLI_VERSION)` to
+configure, so every binary reports:
+
+```
+QEMU emulator version 10.2.4 (sifli-qemu-0.1.0)
+```
+
+`VERSION` stays at the upstream release; the fork's own number lives in
+`SIFLI_VERSION` at the repository root and is bumped to cut a release. The value
+is whitespace-stripped and must be non-empty; both build scripts abort
+otherwise. `SIFLI_VERSION=...` overrides the file for one build; pass the same
+value to `verify-sifli.sh`, which otherwise compares against the file.
+`build-sifli.sh` skips configure once the build directory exists, so a file bump
+or an override needs the build directory recreated (`rm -rf ~/build-sifli`) —
+`ninja` and `ninja reconfigure` both keep the old `--with-pkgversion` value.
+
 Artifacts land in `~/build-sifli/`:
 ```
 qemu-system-arm          ~95 MB
@@ -1118,6 +1134,10 @@ for the full run — items 9–19 are the acceptance items.
 the binaries items 1 and 2 look for. The distributable carries only the 32-bit
 target, so CI sets it to `qemu-system-arm`; a source-tree build should run both.
 
+`SIFLI_VERSION` (default: the `SIFLI_VERSION` file) is the fork version item 1
+expects in `--version`; when overriding it for a build, pass the same value to
+the verify run.
+
 Item 5 checks `Signed-off-by` against the author. With no base it checks only
 `HEAD`; with a range it checks every non-merge commit in it, which is what a
 multi-commit PR needs:
@@ -1185,7 +1205,7 @@ what `SIFLI_VERIFY_SCOPE` selects between (§3).
 
 | # | Check | Nature |
 |---|---|---|
-| 1 | the configured binaries are built (`SIFLI_VERIFY_BINARIES`, both by default) | |
+| 1 | the configured binaries are built and each `--version` first line is exactly `QEMU emulator version <VERSION> (sifli-qemu-<SIFLI_VERSION>)` (`SIFLI_VERIFY_BINARIES`, both by default); both build scripts also refuse a blank `SIFLI_VERSION`, run from a scratch copy | |
 | 2 | `-M help` shows sf32lb52x, sf32lb56x, sf32lb57x and sf32lb58x in every configured binary; 56x rejects `flash-base=0x10000000`; 52x rejects a flash outside MPI1 combined with `mpi1-psram=off`, flash pushing into MPI1, the SBUS alias pushing into PSRAM, and a base outside PSRAM's CBUS view, and verifies MPI2 NOR and MPI1 PSRAM mapping together; 57x rejects a `flash-base` pushing into either PSRAM; 58x rejects an `exec-base` outside PSRAM1 and a flash overlapping either PSRAM view, verifies `-kernel` reads the same data through both views, and pins I2C4's IRQ=115 against the SDK | |
 | 3 | checkpatch 0 errors 0 warnings | |
 | 4 | working tree line endings are LF (not CRLF) | |
@@ -1595,12 +1615,16 @@ CI is a build gate, not the acceptance run. Per platform:
 | Job | Steps | What it proves |
 |---|---|---|
 | linux-x86_64 | `build-dist.sh`, smoke, `verify-sifli.sh` with `SIFLI_VERIFY_SCOPE=no-firmware` against `dist/bin` | the build, that the machines are registered, and items 1–8c incl. qtest and the DCO range |
-| macos-arm64 | `build-dist.sh`, smoke | the build and that the machines are registered |
-| windows-x86_64 | `build-dist.sh`, smoke | the build and that the machines are registered |
+| macos-arm64 | `build-dist.sh`, smoke | the build, the `sifli-qemu-` version string, and that the machines are registered |
+| windows-x86_64 | `build-dist.sh`, smoke | the build, the `sifli-qemu-` version string, and that the machines are registered |
 
-The smoke test is `--version` plus `-M help` against all four machines: it shows
-the artifact starts (its libraries resolve) and carries the SiFli machines. It
-does not exercise a model; on Linux the verify step does.
+The smoke test asserts the exact `--version` banner (`VERSION` plus
+`SIFLI_VERSION`) and runs `-M help` against all four machines: it shows the
+artifact starts (its libraries resolve), that it carries the right version
+string, and that it carries the SiFli machines. It does not exercise a model;
+on Linux the verify step does, including the same exact match (item 1). The
+version assertion is repeated on macOS and Windows because item 1 only runs on
+Linux.
 
 The Linux job needs `netcat-openbsd` for items 8/8b/8c (they drive QEMU through
 `nc -U` on the monitor socket) and `fetch-depth: 0` for item 5 (the DCO range
@@ -1612,6 +1636,11 @@ The step also asserts the scope boundary itself: the log must contain `[8c]`
 and the `[9]-[19] skipped` line, and must not contain `[19]`. Every firmware
 item SKIPs on a runner without the SDK, so without those markers a moved `fi`
 or an inverted condition would still exit 0.
+
+The verify step runs with an explicit `bash` shell, whose `-eo pipefail` makes
+the `verify-sifli.sh | tee` pipeline report the script's exit status. Under the
+implicit `bash -e` the pipeline reported `tee`'s status, so a failing item left
+the job green.
 
 Items 9–19 and `notes/realboard/run.sh` are **not** in CI: they need the SDK,
 the four boards' firmware images and several minutes per item, none of which

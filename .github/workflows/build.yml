@@ -119,13 +119,18 @@ jobs:
       # Starting at all proves the artifact's own dependencies resolve -- the
       # static link on macOS, the distribution's libraries on Linux. The
       # machine check proves this build carries the SiFli machine, which is
-      # what the artifact is for. Neither says anything about whether bundled
-      # libraries were copied correctly; build-dist.sh asserts that separately,
-      # by inspecting references rather than by running anything.
+      # what the artifact is for. The version grep proves build-dist.sh wired
+      # the fork version in on this platform; the Linux verify step checks it
+      # in full, but only on Linux. None of this says anything about whether
+      # bundled libraries were copied correctly; build-dist.sh asserts that
+      # separately, by inspecting references rather than by running anything.
       - name: Smoke test (Linux, macOS)
         if: matrix.os != 'windows'
         run: |
+          expected="QEMU emulator version $(tr -d '[:space:]' < VERSION)"
+          expected="$expected (sifli-qemu-$(tr -d '[:space:]' < SIFLI_VERSION))"
           ./dist/bin/qemu-system-arm --version
+          ./dist/bin/qemu-system-arm --version | tr -d '\r' | grep -qxF "$expected"
           for m in sf32lb52x sf32lb56x sf32lb57x sf32lb58x; do
             ./dist/bin/qemu-system-arm -M help | grep -q "^$m"
           done
@@ -134,7 +139,11 @@ jobs:
         if: matrix.os == 'windows'
         shell: msys2 {0}
         run: |
+          expected="QEMU emulator version $(tr -d '[:space:]' < VERSION)"
+          expected="$expected (sifli-qemu-$(tr -d '[:space:]' < SIFLI_VERSION))"
           ./dist/bin/qemu-system-arm.exe --version
+          # The mingw CRT writes CRLF to the pipe; strip it or -x never matches.
+          ./dist/bin/qemu-system-arm.exe --version | tr -d '\r' | grep -qxF "$expected"
           for m in sf32lb52x sf32lb56x sf32lb57x sf32lb58x; do
             ./dist/bin/qemu-system-arm.exe -M help | grep -q "^$m"
           done

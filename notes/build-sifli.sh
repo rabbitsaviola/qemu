@@ -11,6 +11,8 @@
 # Environment overrides:
 #   SIFLI_QEMU_SRC    defaults to the parent of this script's directory
 #   SIFLI_QEMU_BUILD  defaults to $HOME/build-sifli
+#   SIFLI_VERSION     fork version in --version (defaults to the SIFLI_VERSION
+#                     file at the repository root)
 set -e
 
 export EMSDK_QUIET=1
@@ -18,6 +20,14 @@ export PATH="$HOME/.venvs/qemu/bin:$PATH"
 
 SRC=${SIFLI_QEMU_SRC:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
 BUILD=${SIFLI_QEMU_BUILD:-$HOME/build-sifli}
+SIFLI_VERSION=${SIFLI_VERSION:-$(cat "$SRC/SIFLI_VERSION")}
+# Matches build-dist.sh: the value is embedded in a C string, so strip
+# whitespace and reject a blank.
+SIFLI_VERSION="$(printf '%s' "$SIFLI_VERSION" | tr -d '[:space:]')"
+if [ -z "$SIFLI_VERSION" ]; then
+    echo "ERROR: SIFLI_VERSION is empty" >&2
+    exit 1
+fi
 
 echo "=== source: $SRC"
 echo "=== build:  $BUILD"
@@ -57,7 +67,9 @@ for wrap in "$SRC"/subprojects/*.wrap; do
 done
 
 # Do not reconfigure once configured — configure is slow, and day-to-day code
-# changes only need ninja. To start over completely, rm -rf "$BUILD".
+# changes only need ninja. To start over completely, rm -rf "$BUILD". A changed
+# SIFLI_VERSION is not picked up by ninja; the build directory must be
+# recreated so configure runs with the new value.
 if [ -f "$BUILD/build.ninja" ]; then
     echo "=== 2. configure already exists, skipping ==="
 else
@@ -68,6 +80,7 @@ else
     # and aarch64 binaries.
     "$SRC/configure" \
       --target-list=arm-softmmu,aarch64-softmmu \
+      --with-pkgversion="sifli-qemu-${SIFLI_VERSION}" \
       --disable-docs \
       --disable-tools \
       --disable-guest-agent \

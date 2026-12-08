@@ -13,6 +13,8 @@
 #   SIFLI_VERIFY_SCOPE     all (default) or no-firmware, which skips items 9-19
 #   SIFLI_VERIFY_BINARIES  binaries items 1-2 expect
 #                          (default: qemu-system-arm qemu-system-aarch64)
+#   SIFLI_VERSION      fork version item 1 expects in --version (default: the
+#                      SIFLI_VERSION file; must match the value used to build)
 #   SIFLI_VERIFY_BASE      first commit NOT checked by item 5; when unset only
 #                          SIFLI_VERIFY_HEAD is checked
 #   SIFLI_VERIFY_HEAD      last commit checked by item 5 (default HEAD)
@@ -69,6 +71,52 @@ for bin in $BINARIES; do
         fail "$bin is missing; run build-sifli.sh first"
     fi
 done
+# Without --with-pkgversion the banner falls back to the bare upstream version,
+# so two builds cannot be told apart. Exact match also catches a stale binary
+# or a build configured against a different SIFLI_VERSION.
+sifli_version="${SIFLI_VERSION:-$(cat "$SRC/SIFLI_VERSION" 2>/dev/null)}"
+# Normalise the same way the build scripts do, or a CRLF or padded version file
+# would look like a mismatch.
+sifli_version="$(printf '%s' "$sifli_version" | tr -d '[:space:]')"
+upstream_version="$(tr -d '[:space:]' < "$SRC/VERSION" 2>/dev/null)"
+expected="QEMU emulator version ${upstream_version} (sifli-qemu-${sifli_version})"
+if [ -z "$sifli_version" ]; then
+    fail "SIFLI_VERSION is missing or empty"
+else
+    for bin in $BINARIES; do
+        [ -x "$BUILD/$bin" ] || { skip "$bin is missing"; continue; }
+        banner="$(timeout 5 "$BUILD/$bin" --version 2>/dev/null | head -n 1)"
+        if [ "$banner" = "$expected" ]; then
+            pass "$bin reports sifli-qemu-$sifli_version"
+        else
+            fail "$bin reports '$banner'; expected '$expected'"
+        fi
+    done
+fi
+# A blank value must be refused before configure. A blank file already fails
+# the banner check above, but a blank override leaves the file intact, so the
+# build would spend minutes producing "(sifli-qemu-)" and only a verify run
+# against that build would reject it. Both scripts are copied to a scratch tree
+# so a regression cannot reach the real configure or build directory.
+guard_dir=$(mktemp -d)
+mkdir -p "$guard_dir/src/notes"
+cp "$SRC/build-dist.sh" "$guard_dir/src/"
+cp "$SRC/notes/build-sifli.sh" "$guard_dir/src/notes/"
+cp "$SRC/VERSION" "$SRC/SIFLI_VERSION" "$guard_dir/src/"
+for script in "$guard_dir/src/build-dist.sh" "$guard_dir/src/notes/build-sifli.sh"; do
+    out=$(SIFLI_QEMU_SRC="$guard_dir/src" SIFLI_QEMU_BUILD="$guard_dir/build" \
+          SIFLI_VERSION='   ' timeout 10 bash "$script" 2>&1)
+    rc=$?
+    # The exact output proves the script stopped at the guard; a script that
+    # prints the error and then continues would fail later on the missing
+    # configure and still exit non-zero.
+    if [ "$rc" -ne 0 ] && [ "$out" = "ERROR: SIFLI_VERSION is empty" ]; then
+        pass "$(basename "$script") rejects a blank SIFLI_VERSION"
+    else
+        fail "$(basename "$script") does not refuse a blank SIFLI_VERSION"
+    fi
+done
+rm -rf "$guard_dir"
 echo
 
 # -------------------------------------------- 2. machine visibility (each binary)
