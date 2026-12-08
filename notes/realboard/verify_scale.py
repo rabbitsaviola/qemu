@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""比对 2：co-engine 缩放。采样点全部按**冻住那一刻的寄存器**反算。
+"""Comparison 2: co-engine scaling. Every sample point is derived from the
+**registers at the frozen moment**.
 
-    sx = (SCALE_INIT_CFG1 + dx * SCALE_RATIO_H) >> 16      （sy 同理）
+    sx = (SCALE_INIT_CFG1 + dx * SCALE_RATIO_H) >> 16      (same for sy)
 
-其中 dx/dy 是画布像素相对 `VL_TL_POS` 的偏移，落点超出 `VL_EXTENTS` 就给黑。
-源图是**当场**用宿主 ezip_linux 从固件里那份 ezip_img_data 解出来的资产
-（cap_scale.py 生成的 ezip_image.bin），不是某个留在 /tmp 的旧目录。
+where dx/dy is the canvas pixel's offset from `VL_TL_POS`; a landing point
+outside `VL_EXTENTS` is black. The source is the asset decoded **on the spot**
+from the firmware's own ezip_img_data with the host ezip_linux (cap_scale.py's
+ezip_image.bin), not some old directory left in /tmp.
 
-两个假设一起打分：
+Two hypotheses are scored together:
 
-  正分  上面的缩放映射（模型现在做的）
-  负分  1:1 原样贴——从 TL 起把源图不缩放铺下去，变换单元的旧行为。
-        负对照必须显著低，否则这个测试区分不出缩放有没有做。
+  positive  the scaling mapping above (what the model does now)
+  negative  paste 1:1 — lay the unscaled source down from TL, the transform
+            unit's old behaviour. The negative control must be clearly lower,
+            or this test cannot tell whether scaling happened.
 
     verify_scale.py <workdir>
 """
@@ -22,16 +25,18 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import common as c  # noqa: E402
 
 POSITIVE_MIN = 0.97
-CONTROL_MAX = 0.20        # 实测 0.017 / 0.0185
+CONTROL_MAX = 0.20        # measured 0.017 / 0.0185
 
 
 def check_identity(v, workdir, asset):
-    """multiple=1：co-engine 那条**不带变换**的路。
+    """multiple=1: the co-engine **untransformed** path.
 
-    这次作业的寄存器不能用——抓到的 VL_SCALE_RATIO_H/EXTENTS 是作业完之后
-    的值（HAL 会清 ACTIVE 和 COENG_CFG），拿它反算只会得到一堆假的采样点。
-    所以这里不比寄存器，只验"资产原样贴、逐像素相等"：m1 本来就是 1:1，
-    "1:1 原样贴"在这一档就是正分，负对照不适用。
+    This job's registers cannot be used — the captured VL_SCALE_RATIO_H/EXTENTS
+    are the values after the job (the HAL clears ACTIVE and COENG_CFG), and
+    deriving from them only gives fake sample points. So this case does not use
+    the registers; it only checks "the asset pasted unchanged, pixel-identical":
+    m1 is 1:1 by definition, "paste 1:1" is the positive score here, and a
+    negative control does not apply.
     """
     bpath = os.path.join(workdir, "scale_m1_buffer0.bin")
     if not os.path.exists(bpath):
@@ -39,12 +44,12 @@ def check_identity(v, workdir, asset):
     iw, ih, src = asset
     buf = c.load_pixels(bpath)
     bb = c.bbox(buf)
-    print("\n=== co-engine 缩放, multiple=1（1:1 那条，不按键寄存器判）===")
+    print("\n=== co-engine scaling, multiple=1 (the 1:1 case, not judged from the registers) ===")
     if bb is None:
-        v.bad("m1 buffer0 全黑")
+        v.bad("m1 buffer0 is all black")
         return
     bx, by, bw, bh, nz = bb
-    print("  非黑包围盒=(%d,%d) %dx%d 个数=%d；资产 %dx%d"
+    print("  non-black bbox=(%d,%d) %dx%d count=%d; asset %dx%d"
           % (bx, by, bw, bh, nz, iw, ih))
     ok = n = 0
     for dy in range(min(bh, ih)):
@@ -53,16 +58,16 @@ def check_identity(v, workdir, asset):
             if buf[(by + dy) * c.CANVAS_W + bx + dx] == src[dy * iw + dx]:
                 ok += 1
     ratio = ok / n if n else 0.0
-    print("  资产 1:1 原样贴: %d/%d = %.4f" % (ok, n, ratio))
+    print("  asset pasted 1:1: %d/%d = %.4f" % (ok, n, ratio))
     v.check(ratio >= POSITIVE_MIN,
-            "m1 资产 1:1 贴 %.4f ≥ %.2f" % (ratio, POSITIVE_MIN))
+            "m1 asset pasted 1:1 %.4f >= %.2f" % (ratio, POSITIVE_MIN))
 
 
 def check_multiple(v, workdir, asset, m):
     bpath = os.path.join(workdir, "scale_m%d_buffer0.bin" % m)
     rpath = os.path.join(workdir, "scale_m%d_regs.txt" % m)
     if not (os.path.exists(bpath) and os.path.exists(rpath)):
-        v.bad("m%d 缺抓取（%s / %s）" % (m, bpath, rpath))
+        v.bad("m%d capture missing (%s / %s)" % (m, bpath, rpath))
         return
 
     iw, ih, src = asset
@@ -79,21 +84,22 @@ def check_multiple(v, workdir, asset, m):
     buf = c.load_pixels(bpath)
 
     bw, bh = lx1 - lx0 + 1, ly1 - ly0 + 1
-    print("\n=== co-engine 缩放, multiple=%d ===" % m)
-    print("  寄存器 VL_TL_POS=(%d,%d) VL_BR_POS=(%d,%d) -> 框 %dx%d"
+    print("\n=== co-engine scaling, multiple=%d ===" % m)
+    print("  registers VL_TL_POS=(%d,%d) VL_BR_POS=(%d,%d) -> box %dx%d"
           % (lx0, ly0, lx1, ly1, bw, bh))
     print("  SCALE_RATIO_H=0x%x (%.4f) V=0x%x (%.4f)"
           % (px, px / 65536.0, py, py / 65536.0))
     print("  SCALE_INIT_CFG1=0x%x (%.4f) CFG2=0x%x (%.4f)"
           % (ix, ix / 65536.0, iy, iy / 65536.0))
-    print("  VL_EXTENTS max_col=%d max_line=%d；资产 %dx%d"
+    print("  VL_EXTENTS max_col=%d max_line=%d; asset %dx%d"
           % (max_col, max_line, iw, ih))
     bb = c.bbox(buf)
     if bb:
-        print("  buffer0 非黑包围盒=(%d,%d) %dx%d 个数=%d"
+        print("  buffer0 non-black bbox=(%d,%d) %dx%d count=%d"
               % (bb[0], bb[1], bb[2], bb[3], bb[4]))
 
-    # 两个假设都跑满整幅画布：框外应当是黑的，也要算进去。
+    # both hypotheses run over the whole canvas: outside the box must be black,
+    # and that counts too.
     pos_ok = pos_n = box_ok = box_n = ctl_ok = ctl_n = 0
     for y in range(c.CANVAS_H):
         in_y = ly0 <= y <= ly1
@@ -112,7 +118,7 @@ def check_multiple(v, workdir, asset, m):
                 box_n += 1
                 if got == want:
                     box_ok += 1
-                # 负对照：同一批像素，换成"源图从 TL 起 1:1 铺"。
+                # negative control: the same pixels, with "the source laid from TL 1:1".
                 ctl_n += 1
                 if 0 <= dx < iw and 0 <= dy < ih and got == src[dy * iw + dx]:
                     ctl_ok += 1
@@ -124,30 +130,30 @@ def check_multiple(v, workdir, asset, m):
     pos = pos_ok / pos_n if pos_n else 0.0
     box = box_ok / box_n if box_n else 0.0
     ctl = ctl_ok / ctl_n if ctl_n else 0.0
-    print("  全帧 按寄存器映射: %d/%d = %.4f" % (pos_ok, pos_n, pos))
-    print("  框内 按寄存器映射: %d/%d = %.4f" % (box_ok, box_n, box))
-    print("  负对照 1:1 原样贴: %d/%d = %.4f" % (ctl_ok, ctl_n, ctl))
+    print("  whole frame, register mapping: %d/%d = %.4f" % (pos_ok, pos_n, pos))
+    print("  inside box, register mapping: %d/%d = %.4f" % (box_ok, box_n, box))
+    print("  negative control, paste 1:1: %d/%d = %.4f" % (ctl_ok, ctl_n, ctl))
 
     v.check(box >= POSITIVE_MIN,
-            "m%d 框内正分 %.4f ≥ %.2f" % (m, box, POSITIVE_MIN))
+            "m%d inside-box positive %.4f >= %.2f" % (m, box, POSITIVE_MIN))
     v.check(pos >= POSITIVE_MIN,
-            "m%d 全帧正分 %.4f ≥ %.2f" % (m, pos, POSITIVE_MIN))
+            "m%d whole-frame positive %.4f >= %.2f" % (m, pos, POSITIVE_MIN))
     v.check(ctl <= CONTROL_MAX,
-            "m%d 负对照 %.4f ≤ %.2f" % (m, ctl, CONTROL_MAX))
+            "m%d negative control %.4f <= %.2f" % (m, ctl, CONTROL_MAX))
 
 
 def main():
     if len(sys.argv) < 2:
-        sys.exit("用法：verify_scale.py <workdir>")
+        sys.exit("usage: verify_scale.py <workdir>")
     workdir = sys.argv[1]
-    v = c.Verdict("co-engine 缩放")
+    v = c.Verdict("co-engine scaling")
 
     asset_path = os.path.join(workdir, c.EZIP_ASSET_NAME)
     if not os.path.exists(asset_path):
-        v.bad("缺 %s，先跑 cap_scale.py" % asset_path)
+        v.bad("missing %s; run cap_scale.py first" % asset_path)
         v.finish()
     asset = c.load_asset(asset_path)
-    print("资产 %s：%dx%d（当场解出来的那版）"
+    print("asset %s: %dx%d (the version decoded on the spot)"
           % (c.EZIP_ASSET_NAME, asset[0], asset[1]))
 
     for m in (2, 3):

@@ -317,7 +317,7 @@ static void sifli_lcdc_write_single(SifliLcdcState *s, uint32_t v)
  * through HCPU_MPI_SBUS_ADDR() (bf0_hal_lcdc.c:1727), which lifts the MPI
  * CBUS window -- flash -- by 0x50000000 so the memory interface can tell an
  * external access from a CPU one. The machine maps that alias onto the same
- * flash (peripherals.md §8.2), so the register is read as given: the address
+ * flash (DESIGN.md §8.2), so the register is read as given: the address
  * space resolves both forms.
  */
 

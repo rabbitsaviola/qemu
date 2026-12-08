@@ -1,75 +1,80 @@
-# sifli-qemu：构建与验证
+# sifli-qemu: build and verification
 
-这份文档记录本仓库（QEMU 10.2.4 的 SiFli fork）怎么构建、怎么验证，
-以及环境里那些不看就会踩的坑。
+This document records how this repository (a SiFli fork of QEMU 10.2.4) is
+built and verified, and the environment traps that bite if you do not know
+about them.
 
-**所有操作都在 WSL 里做**——Windows 侧没有 gcc/meson，编不了。
+**Do everything in WSL** — the Windows side has no gcc/meson and cannot build.
 
-脚本都在 `notes/` 下（不在 $HOME）：**本地开发**用前五个，**分发产物**用后两个。
+The scripts live under `notes/` (not in `$HOME`): **local development** uses the
+first four, **distributable artifacts** use the last two.
 
-| 文件 | 用途 |
+| File | Purpose |
 |---|---|
-| `build-sifli.sh` | 本地构建（configure 过就跳过，日常只跑 ninja） |
-| `verify-sifli.sh` | 一条命令跑完二十二项检查，退出码可直接进 CI |
-| `qtest-sifli.sh` | 单独验外设写路径，被 verify 的第 7 项调用 |
-| `qtest-touch.py` | `qtest-sifli.sh` 的第 [17] 项：触控链，要 qtest 和 QMP 交错 |
-| `peripherals.md` | 外设模型是怎么设计的、怎么加新的 |
-| `build-and-verify.md` | 本文 |
-| `../build-dist.sh` | 构建**可分发的产物**（三平台），见 §6 |
-| `../build-static-deps.sh` | macOS 的静态依赖，被 build-dist.sh 调用 |
+| `build-sifli.sh` | local build (skips configure once done; day to day only ninja runs) |
+| `verify-sifli.sh` | all twenty-two checks in one command; exit code is CI-ready |
+| `qtest-sifli.sh` | peripheral write paths on their own; called by verify item 7 |
+| `qtest-touch.py` | `qtest-sifli.sh` item [17]: the touch chain, needing qtest and QMP interleaved |
+| `DESIGN.md` | model architecture and machine family (§0–§17) |
+| `build-and-verify.md` | this document |
+| `../build-dist.sh` | build **distributable artifacts** (three platforms), see §6 |
+| `../build-static-deps.sh` | macOS static dependencies, called by build-dist.sh |
 
 ---
 
-## 0. 两个环境前提
+## 0. Two environment preconditions
 
-**① 从 Git Bash 调 wsl 时必须加 `MSYS_NO_PATHCONV=1`**
+**① `MSYS_NO_PATHCONV=1` is required when calling wsl from Git Bash**
 
-否则 MSYS 会把 `/home/...` 当成 Windows 路径转换成 `C:/Program Files/Git/home/...`：
+Otherwise MSYS treats `/home/...` as a Windows path and rewrites it to
+`C:/Program Files/Git/home/...`:
 
 ```bash
-# 错
+# wrong
 wsl.exe -d ubuntu-24.04 -- bash /home/x/y.sh
 #   bash: C:/Program Files/Git/home/x/y.sh: No such file or directory
 
-# 对
+# right
 MSYS_NO_PATHCONV=1 wsl.exe -d ubuntu-24.04 -- bash /home/x/y.sh
 ```
 
-**② meson / ninja 装在 venv 里，系统没有**
+**② meson / ninja live in a venv; the system has neither**
 
 ```
 $HOME/.venvs/qemu/bin/     # meson 1.12 + ninja
 ```
 
-原因：Ubuntu 24.04 自带的 pip 被 PEP 668 挡住，而 `apt install` 需要 sudo 密码。
-venv 是免 sudo 的绕法。构建脚本里已经 `export PATH` 了。
+Reason: Ubuntu 24.04's pip is blocked by PEP 668, and `apt install` needs a sudo
+password. The venv is the no-sudo workaround. The build script already does the
+`export PATH`.
 
 ---
 
-## 1. 构建
+## 1. Build
 
 ```bash
 bash notes/build-sifli.sh
 ```
 
-脚本做的事：
-1. 补齐 wrap 子项目（见 §4 坑 ③）
-2. `configure --target-list=arm-softmmu,aarch64-softmmu ...`（已配置过会跳过）
-3. `ninja -j6`（见 §4 坑 ⑤）
+What the script does:
+1. fill in the wrap subprojects (see §4 trap ③)
+2. `configure --target-list=arm-softmmu,aarch64-softmmu ...` (skipped once configured)
+3. `ninja -j6` (see §4 trap ⑤)
 
-产物在 `~/build-sifli/`：
+Artifacts land in `~/build-sifli/`:
 ```
 qemu-system-arm          ~95 MB
 qemu-system-aarch64     ~116 MB
 ```
 
-**为什么两个 target 都编**：要验证 machine 在两个二进制里都可见（见 §2 第 1 项）。
+**Why build both targets**: to verify the machine is visible in both binaries
+(see §2 item 1).
 
 ---
 
-## 2. 验证
+## 2. Verification
 
-### ① machine 可见性 —— **两个二进制都要查**
+### ① machine visibility — **check both binaries**
 
 ```bash
 cd ~/build-sifli
@@ -77,42 +82,46 @@ cd ~/build-sifli
 ./qemu-system-aarch64 -M help | grep -E 'sf32lb5(2|6)x'
 ```
 
-两边都必须输出：
+Both must print:
 
 ```
 sf32lb52x            SiFli SF32LB52x (Cortex-M33)
 ```
 
-**只出现一边、或都不出现 = TypeInfo 的 `.interfaces` 写错了。**
+**Only one side showing, or neither = the TypeInfo's `.interfaces` is wrong.**
 
-原因：`-M help` 和 `-M <name>` 的查找都走接口过滤（`qom/object.c:1117`）：
+Reason: both `-M help` and `-M <name>` lookups go through an interface filter
+(`qom/object.c:1117`):
 
 ```c
 if (data->implements_type &&
     !object_class_dynamic_cast(k, data->implements_type)) {
-    return;                     /* 不实现该 interface 的类被跳过 */
+    return;                     /* classes not implementing the interface are skipped */
 }
 ```
 
-调用方 `object_class_get_list(target_machine_typename(), false)`
-（`system/vl.c:1570, 1680`）。
+The caller is `object_class_get_list(target_machine_typename(), false)`
+(`system/vl.c:1570, 1680`).
 
-| 定义方式 | 实现的 interface | `-M help` 里 |
+| How it is defined | Interfaces implemented | In `-M help` |
 |---|---|---|
-| `DEFINE_MACHINE_ARM(...)` | `arm_machine_interfaces`（arm + aarch64 两个） | 两个二进制都有 |
-| 手写 TypeInfo 带 `.interfaces = arm_machine_interfaces` | 同上 | 同上 |
-| **裸 `DEFINE_MACHINE(...)`** | **无** | **两边都没有（静默失效）** |
+| `DEFINE_MACHINE_ARM(...)` | `arm_machine_interfaces` (both arm and aarch64) | present in both binaries |
+| hand-written TypeInfo with `.interfaces = arm_machine_interfaces` | same | same |
+| **bare `DEFINE_MACHINE(...)`** | **none** | **absent from both (silent failure)** |
 
-最后一行的实例：上游 `max78000fthr` 因为漏掉接口**从 `-M help` 里消失**，
-编译不报错、`-M` 也选不到。
+The last row happened upstream: `max78000fthr` disappeared from `-M help`
+because it omitted the interface; nothing failed to compile and `-M` could not
+select it either.
 
-**为什么 aarch64 也能跑 Cortex-M**：两个二进制编译自同一份 `target/arm/`，
-`cortex-m33` 就在 `target/arm/tcg/cpu-v7m.c`，区别只是 `TARGET_AARCH64` /
-`TARGET_LONG_BITS` 宏。实测同一份固件在 aarch64 上输出完全一致。
+**Why aarch64 can run Cortex-M too**: both binaries are built from the same
+`target/arm/`; `cortex-m33` is in `target/arm/tcg/cpu-v7m.c`, and the only
+difference is the `TARGET_AARCH64` / `TARGET_LONG_BITS` macros. Measured: the
+same firmware produces identical output on aarch64.
 
-### ② 功能回归 —— 跑真实板子固件
+### ② functional regression — run real-board firmware
 
-这是唯一一项能证伪的检查：SDK 原样 scons 构建、**固件一行不改**，跑真实板子。
+This is the only check that can falsify: the SDK's own `scons` build,
+**firmware not modified by a single line**, run on the real board's behalf.
 
 ```bash
 cd ~/build-sifli
@@ -120,45 +129,50 @@ timeout 60 ./qemu-system-arm -M sf32lb52x -nographic \
   -kernel /mnt/e/code2/SiFli-SDK/example/get-started/hello_world/rtt/project/build_sf32lb52-lcd_a128r16_hcpu/main.elf
 ```
 
-期望最后两行：
+Expected last two lines:
 
 ```
 Hello world!
 msh />
 ```
 
-固件**停在 shell 上等输入、永远不会自己退出**，所以脚本是边看输出边把它杀掉
-——看到 `msh />` 就结束，实测 **2.6 秒**。（60 秒是上限，只有跑不到 shell 才会
-等满，那正是失败的情形。）
+The firmware **stops at the shell waiting for input and never exits on its own**,
+so the script watches the output and kills it — finishing as soon as `msh />`
+appears, measured at **2.6 seconds**. (60 seconds is the cap; it is only reached
+if the shell never comes up, which is exactly the failure case.)
 
-**不带 `-semihosting`，这是重点。** 固件的 `rt_kprintf` 走完整链路：
+**No `-semihosting`, and that is the point.** The firmware's `rt_kprintf` takes
+the whole chain:
 
 ```
-rt_kprintf → drv_usart.c 的 sifli_putc → 写 USART1->TDR
-           → sifli-usart 模型 → chardev → stdout
+rt_kprintf → drv_usart.c's sifli_putc → write USART1->TDR
+           → sifli-usart model → chardev → stdout
 ```
 
-链路上任何一环断了，一行字都出不来。而**带上 `-semihosting` 就等于绕开了要验的
-东西**——那会让固件用 `BKPT 0xAB` 把字符直接交给宿主（`semihosting/arm-compat-semi.c`），
-一个 HAL 寄存器都不碰。
+Break any link and not one character appears. **Adding `-semihosting` bypasses
+precisely what is being verified** — it makes the firmware hand characters to the
+host with `BKPT 0xAB` (`semihosting/arm-compat-semi.c`) without touching a single
+HAL register.
 
-固件构建：
+Firmware build:
 
 ```bash
 cd <SDK>/example/get-started/hello_world/rtt/project
 scons --board=sf32lb52-lcd_a128r16_hcpu -j8
 ```
 
-**注意两棵树的固件不一样**：`SiFli-SDK` 和 `qemu-support` 的 `hello_world`
-源码不同（一个打 `Hello world3!`，一个打 `Hello world!`），`ptab.yaml` 的分区
-布局也不同。报问题时要说清用的是哪棵树的固件。
+**Note that the two trees' firmware differ**: `SiFli-SDK` and `qemu-support`
+have different `hello_world` sources (one prints `Hello world3!`, the other
+`Hello world!`) and different `ptab.yaml` partition layouts. When reporting a
+problem, say which tree's firmware was used.
 
-#### EZIP 示例固件 —— 从"跑起来"到"跑对了"
+#### EZIP example firmware — from "it runs" to "it runs correctly"
 
-上面那条只证明固件**跑起来了**。`example/hal/ezip` 更进一步：它自带测试向量和
-期望资产，`main()` 依次跑 EZIP 私有格式（轮询）、EZIP 私有格式（中断）、LZ4、
-GZIP，每一条都把解出来的缓冲和期望资产整个 `memcmp` 一遍，对了才打
-`[EZIP]Output is correct.`。
+The check above only proves the firmware **runs**. `example/hal/ezip` goes
+further: it carries test vectors and expected assets, and `main()` runs EZIP
+private format (polling), EZIP private format (interrupt), LZ4 and GZIP in turn,
+`memcmp`ing every decoded buffer against the expected asset and printing
+`[EZIP]Output is correct.` only on a match.
 
 ```bash
 cd <SDK>/example/hal/ezip/project
@@ -170,25 +184,29 @@ timeout 120 ./qemu-system-arm -M sf32lb52x,ezip-tool=<SDK>/tools/png2ezip/ezip_l
   -kernel <SDK>/example/hal/ezip/project/build_sf32lb52-lcd_a128r16_hcpu/main.elf
 ```
 
-期望四句 `[EZIP]Output is correct.`，且没有 `incorrect`。四句齐了说明三条解码
-路径和两种完成握手都对：私有格式（真的 spawn 了 `ezip_linux`）、LZ4、GZIP，
-以及轮询读 `INT_MASK` 与中断走 `INT_EN`/IRQ 89 这两条路。这个固件最后 `while(1)`
-不退出，脚本同样是看着输出把它杀掉。
+Expect four `[EZIP]Output is correct.` lines and no `incorrect`. Four lines mean
+all three decode paths and both completion handshakes are right: private format
+(the model really spawned `ezip_linux`), LZ4, GZIP, and both polling `INT_MASK`
+and the interrupt path through `INT_EN`/IRQ 89. This firmware ends in `while(1)`
+and does not exit; the script watches the output and kills it.
 
-`ezip-tool=` 不给的话私有格式那两条就解不出来（模型记一笔后照常完成，不挂死），
-所以脚本在找不到工具时整项 `[SKIP]`。
+Without `ezip-tool=`, the two private-format lines cannot decode (the model logs
+it and completes normally instead of hanging), so the script SKIPs the whole item
+when the tool is missing.
 
-SDK 在 `/mnt/e` 上时 `source export.sh` 会卡很久，见 §4⑦。
+`source export.sh` is slow when the SDK is on `/mnt/e`; see §4⑦.
 
-#### EPIC 示例固件 —— 像素对不对
+#### EPIC example firmware — are the pixels right?
 
-`example/hal/epic` 跑两级 alpha 混合：前景蓝 150×100 @(50,50)、背景红 150×100
-@(100,100)，两个都 `alpha=128`，混到 250×200 输出区的全屏（390 像素宽）buffer
-里。三个 buffer 都在 PSRAM（`L2_NON_RET_BSS_SECT` → `.RW_PSRAM_NON_RET`）。
+`example/hal/epic` runs two-level alpha blending: foreground blue 150×100
+@(50,50), background red 150×100 @(100,100), both `alpha=128`, blended into a
+full-screen (390-pixel-wide) buffer in a 250×200 output area. All three buffers
+are in PSRAM (`L2_NON_RET_BSS_SECT` → `.RW_PSRAM_NON_RET`).
 
-**这个例程自己不查像素**，只查 `HAL_EPIC_BlendStartEx` 的返回值，所以 `EPIC
-blend succeeded` 只说明 HAL 的调用序列在模型上走完了。真正的检查是脚本把输出
-buffer 从内存里读回来自己比：
+**This example does not check pixels itself**; it only checks
+`HAL_EPIC_BlendStartEx`'s return value, so `EPIC blend succeeded` only means the
+HAL's call sequence completed on the model. The real check is the script reading
+the output buffer back from memory and comparing it:
 
 ```bash
 cd <SDK>/example/hal/epic/project
@@ -200,49 +218,59 @@ timeout 120 ./qemu-system-arm -M sf32lb52x \
   -kernel <SDK>/example/hal/epic/project/build_sf32lb52-lcd_a128r16_hcpu/main.elf
 ```
 
-固件跑起来之后，在 monitor 里敲（`(qemu) ` 是提示符，不是要敲的内容）：
+Once the firmware is running, type this into the monitor (`(qemu) ` is the
+prompt, not part of what you type):
 
 ```
 stop
 xp /1wx 0x60417afc
 ```
 
-`stop` 把 CPU 停住——例程最后是 `while(1)`，不停机读到的是会变的内存。`xp` 按
-**物理**地址读内存，`/1wx` 是"读一个单位、单位宽 4 字节、十六进制显示"。
+`stop` halts the CPU — the example ends in `while(1)`, and reading without
+stopping gives memory that is still changing. `xp` reads **physical** memory;
+`/1wx` means "one unit, 4 bytes wide, displayed in hex".
 
-`0x60417afc` 是重叠区那个采样点：buffer2 的 `0x60400000` + 124 行 × 780 字节 +
-150 像素 × 2 字节。一个 word 装两个像素，读回来是 `0x80088008`。
+`0x60417afc` is one sample point in the overlap area: buffer2's `0x60400000` +
+124 rows × 780 bytes + 150 pixels × 2 bytes. One word holds two pixels, and it
+reads back as `0x80088008`.
 
-**monitor 不认 `#` 注释**，注释别敲进去（会报 `unknown command: '#'`）。
+**The monitor does not understand `#` comments**; do not type them in (it
+reports `unknown command: '#'`).
 
-输出 buffer 的地址是链接期定的（`__PSRAM_BASE`），所以脚本从符号表里读
-`buffer2`，不写死。采样点按区域挑，四个区域的值互不相同：
+The output buffer's address is fixed at link time (`__PSRAM_BASE`), so the
+script reads `buffer2` from the symbol table instead of hard-coding it. The
+sample points are chosen so the four regions have different values:
 
-| 区域 | 采样点 | 期望 |
+| Region | Sample points | Expected |
 |---|---|---|
-| 画布（没被任何图层覆盖） | (10,10) (260,60) | `0x00000000` |
-| 只有前景 | (74,74) (198,74) | `0x00100010` |
-| 只有背景 | (240,124) (148,196) | `0x80008000` |
-| 前景与背景重叠 | (150,124) | `0x80088008` |
+| canvas (covered by no layer) | (10,10) (260,60) | `0x00000000` |
+| foreground only | (74,74) (198,74) | `0x00100010` |
+| background only | (240,124) (148,196) | `0x80008000` |
+| foreground/background overlap | (150,124) | `0x80088008` |
 
-蓝和红都是 `0x10`/`0x8000`，即 31 级里的 16 级 ≈ 128/255，alpha 生效了。重叠处
-是 `0x8008`：红盖在蓝上，红得 16 级、蓝被压到 8 级（`16 × 127/255`）。**混合的
-具体取整值取决于模型怎么算，但这四处各不相同就说明图层位置和混合顺序是对的**
-——位置错一个像素，采样点就会落到另一个区域上，值立刻不对。
+Blue and red are both `0x10`/`0x8000`, i.e. level 16 of 31 ≈ 128/255, so alpha
+is working. The overlap is `0x8008`: red over blue, red at 16 and blue pressed
+to 8 (`16 × 127/255`). **The exact rounded blend value depends on how the model
+computes it, but the four regions differing proves the layer positions and blend
+order are right** — off by one pixel, a sample lands in another region and the
+value is immediately wrong.
 
-这一项同时验到了 PSRAM 数据：`.RW_PSRAM_NON_RET` 有 0x868a0 字节。`hello_world`
-里这个段是 0，第 9 项碰的是 MPI1 PSRAM 的取指通路（ptab 的
-`exec: {region: psram1}`），数据区没有负载。顺带也验了 EPIC 的两条地址通路
-——`AHB_MEM` 走 CPU 地址、图层 `SRC` 走 SBUS 别名，见 `peripherals.md` §8.2。
+This item also exercises PSRAM data: `.RW_PSRAM_NON_RET` is 0x868a0 bytes. In
+`hello_world` that section is 0, and item 9 only exercises MPI1 PSRAM's
+instruction-fetch path (ptab's `exec: {region: psram1}`) with no data payload.
+It also exercises EPIC's two address paths — `AHB_MEM` through the CPU address,
+layer `SRC` through the SBUS alias; see `DESIGN.md` §8.2.
 
-#### 56x 示例固件 —— ramless DPI 与 PTC 完成中断
+#### 56x example firmware — ramless DPI and the PTC completion interrupt
 
-同一个 `example/hal/epic` 换 56x 板子编，盖住 52x 上不存在的一整条链：56x 的
-RGB 屏没有 GRAM，`draw_rect_async` 靠 PTC1 中断放 `draw_sem`，不是 LCDC 的 EOF
-（`peripherals.md` §9.6）；EPIC 的图层 buffer 在 56x 的 PSRAM
-（0x60000000 起），flash 的 SBUS 别名在 0x64000000，两边不冲突（§8.2）。
-PTC 模型不发帧完成中断的话，`draw_core()` 会打 `lcd_timeout_error`
-然后断言，所以这一项是 56x 显示通路唯一的验收。
+The same `example/hal/epic`, built for a 56x board, covers a whole chain that
+does not exist on 52x: 56x's RGB panel has no GRAM, and `draw_rect_async`
+releases `draw_sem` through PTC1's interrupt rather than LCDC EOF
+(`DESIGN.md` §9.6); EPIC's layer buffers are in 56x's PSRAM (from 0x60000000)
+and flash's SBUS alias is at 0x64000000, so the two do not collide (§8.2). If
+the PTC model sends no frame-completion interrupt, `draw_core()` prints
+`lcd_timeout_error` and asserts, so this item is the only acceptance for 56x's
+display path.
 
 ```bash
 cd <SDK>/example/hal/epic/project
@@ -255,38 +283,43 @@ timeout 120 ./qemu-system-arm -M sf32lb56x \
   -kernel <SDK>/example/hal/epic/project/build_sf32lb56-lcd_n16r12n1_hcpu/main.elf
 ```
 
-56x machine 和 52x 在同一个二进制里，用平时那个 `~/build-sifli` 就行；如果
-另外开过构建目录（比如 worktree 的 `~/build-sifli-56x`），把 `cd` 换过去，
-跑 `verify-sifli.sh` 时用 `SIFLI_QEMU_BUILD=` 指同一个目录。
+The 56x machine and 52x are in the same binary, so the usual `~/build-sifli`
+works; if you have another build directory (say a worktree's
+`~/build-sifli-56x`), change the `cd` and point `SIFLI_QEMU_BUILD=` at the same
+directory when running `verify-sifli.sh`.
 
-等串口出现 `EPIC blend succeeded` 和 `draw_rect_async called`（一秒以内），
-然后从 monitor 截图：
+Wait for `EPIC blend succeeded` and `draw_rect_async called` on serial (within a
+second), then capture from the monitor:
 
 ```
 screendump /tmp/epic56.ppm
 ```
 
-面板是 1024×600（HTM-H070A20），buffer2 的行宽也是 1024 像素。采样点同 52x
-那一项，但这次读的是 **screendump 的像素**，不是 buffer2：这些像素只可能来自
-`sifli_lcdc_render_layer()`，而它只在 PTC 帧边界被调用。`-display none` 下
-screendump 照样有东西可截（面板不在时 LCDC 的 console 仍在），不需要 SDL。
+The panel is 1024×600 (HTM-H070A20), and buffer2's row width is also 1024
+pixels. The sample points are the same as the 52x item, but this time they are
+read from the **screendump**, not buffer2: those pixels can only come from
+`sifli_lcdc_render_layer()`, and that is only called at PTC frame boundaries.
+Under `-display none` the screendump still has content (LCDC's console exists
+even without a panel), so SDL is not needed.
 
-| 区域 | 采样点 | 期望 RGB888 |
+| Region | Sample point | Expected RGB888 |
 |---|---|---|
-| 只有前景（蓝，alpha 128） | (60,60) | `(0,0,132)` |
-| 前景与背景重叠 | (120,120) | `(132,0,66)` |
-| 只有背景（红，alpha 128） | (220,180) | `(132,0,0)` |
-| 画布（没画到） | (300,300) | `(0,0,0)` |
+| foreground only (blue, alpha 128) | (60,60) | `(0,0,132)` |
+| foreground/background overlap | (120,120) | `(132,0,66)` |
+| background only (red, alpha 128) | (220,180) | `(132,0,0)` |
+| canvas (not drawn) | (300,300) | `(0,0,0)` |
 
-`verify-sifli.sh` 第 12 项会自动跑这一遍，并在串口里找
-`draw_core timeout` / `lcd_timeout_error` / `Assertion failed`；出现任何一个都
-算失败。固件路径用 `SIFLI_EPIC56_FW=` 覆盖，传 `-` 跳过。
+`verify-sifli.sh` item 12 runs this automatically and looks for
+`draw_core timeout` / `lcd_timeout_error` / `Assertion failed` on serial; any of
+them is a failure. Override the firmware path with `SIFLI_EPIC56_FW=`; pass `-`
+to skip.
 
-#### 57x / 58x 示例固件 —— QSPI 屏与各自的启动路径
+#### 57x / 58x example firmware — QSPI panels and their own boot paths
 
-同一个 `example/hal/epic` 换 57x/58x 板子编。两块的屏都是 QSPI 的 CO5300，
-所以要带 `-device sifli-lcd-panel`；57x 的 LCDC 用前移后的寄存器块，58x 用
-52x 的，EPIC 分别是第三套位域和 56x 位域。
+The same `example/hal/epic` built for 57x/58x boards. Both panels are QSPI
+CO5300, so `-device sifli-lcd-panel` is required; 57x's LCDC uses the moved
+register block, 58x uses 52x's, and EPIC uses the third bitfield layout and 56x's
+bitfields respectively.
 
 ```bash
 cd <SDK>/example/hal/epic/project
@@ -302,7 +335,7 @@ timeout 120 ./qemu-system-arm -M sf32lb58x \
   -kernel <SDK>/example/hal/epic/project/build_sf32lb58-lcd_n16r32n1_qspi_hcpu/main.elf
 ```
 
-两边的串口都应出现：
+Both serial logs should show:
 
 ```
 HAL_EPIC_Init ok
@@ -313,16 +346,17 @@ LCD Info: Width=390, Height=450, BPP=16
 draw_rect_async called
 ```
 
-出现 `Assertion failed` / `HAL_AssertFailed` 即失败。57x 在控制台初始化之前
-要先过 BT_MAC 的 RC 标定、EFUSEC 的 PKGID 和 MPI 的 OPSRAM 校准；58x 要从
-PSRAM1 取向量、并把 RETM 的 veneer 拷进去（`peripherals.md` §12.8）。固件路径
-用 `SIFLI_EPIC57_FW=` / `SIFLI_EPIC58_FW=` 覆盖，传 `-` 跳过。
+`Assertion failed` / `HAL_AssertFailed` means failure. Before console init, 57x
+must get through BT_MAC RC calibration, EFUSEC PKGID and MPI OPSRAM calibration;
+58x must fetch vectors from PSRAM1 and copy the RETM veneers in
+(`DESIGN.md` §12.8). Override the firmware paths with `SIFLI_EPIC57_FW=` /
+`SIFLI_EPIC58_FW=`; pass `-` to skip.
 
-#### 57x EPD / 58x DSI —— 另外两条显示路径
+#### 57x EPD / 58x DSI — two more display paths
 
-57x 的墨水屏板用 `epd_opm060da`（`LCD_CONF` 接口 8，尺寸来自 TCON），58x 的
-DSI 板用 `jd9365da`（接口 7，尺寸来自 `DPI_IF_CONF4`）。两条的模型差异见
-`peripherals.md` §9.7/§9.8。
+57x's e-paper board uses `epd_opm060da` (`LCD_CONF` interface 8, size from TCON),
+and 58x's DSI board uses `jd9365da` (interface 7, size from `DPI_IF_CONF4`). The
+model differences are in `DESIGN.md` §9.7/§9.8.
 
 ```bash
 cd <SDK>/example/hal/epic/project
@@ -333,35 +367,37 @@ cd ~/build-sifli
 timeout 180 ./qemu-system-arm -M sf32lb57x \
   -display none -serial file:/tmp/epd57.log \
   -kernel <SDK>/example/hal/epic/project/build_sf32lb57-dpi-hdk_n16r8_epd_hcpu/main.elf
-# DSI 屏不在 QSPI 上，也不能加 -device sifli-lcd-panel
+# the DSI panel is not on QSPI, so do not add -device sifli-lcd-panel
 timeout 180 ./qemu-system-arm -M sf32lb58x \
   -display none -serial file:/tmp/dsi58.log \
   -kernel <SDK>/example/hal/epic/project/build_sf32lb58-lcd_n16r32n1_dsi_hcpu/main.elf
 ```
 
-EPD 串口应出现 `Found lcd epd_opm060da id:19386h`、
-`LCD Info: Width=1032, Height=758, BPP=0`、
-`Done. Start to flush total_frames = 32`、`draw_rect_async called`，以及逐帧
-推进的 `ISR: Take`；screendump 是 1032×758，红色区域为灰阶 2
-（`(33,32,33)`）。DSI 串口应出现 `Found lcd jd9365da id:8000h`、
-`LCD Info: Width=800, Height=1280, BPP=24`、`draw_rect_async called`；
-screendump 是 800×1280，blend 采样点为 `(0,0,132)`、`(132,0,0)`、
-`(132,0,66)`。出现断言即失败。固件路径用 `SIFLI_EPD57_FW=` /
-`SIFLI_DSI58_FW=` 覆盖，传 `-` 跳过。
+EPD serial should show `Found lcd epd_opm060da id:19386h`,
+`LCD Info: Width=1032, Height=758, BPP=0`,
+`Done. Start to flush total_frames = 32`, `draw_rect_async called`, and
+`ISR: Take` advancing frame by frame; the screendump is 1032×758 and the red
+region is grey level 2 (`(33,32,33)`). DSI serial should show
+`Found lcd jd9365da id:8000h`, `LCD Info: Width=800, Height=1280, BPP=24`,
+`draw_rect_async called`; the screendump is 800×1280 and the blend sample points
+are `(0,0,132)`, `(132,0,0)`, `(132,0,66)`. An assertion means failure. Override
+firmware paths with `SIFLI_EPD57_FW=` / `SIFLI_DSI58_FW=`; pass `-` to skip.
 
-#### 56x tick 双路 —— HCLK / FREQ_SCALING
+#### 56x tick dual path — HCLK / FREQ_SCALING
 
-56x 没有 52x 的 HRC48/60 固定 tick 源：`drv_common.c` 只给 52x/57x 定义
-`SYSTICK_HIGH_PRICISION_FIXED_CLK_SUPPORT`。不开 `BSP_PM_FREQ_SCALING` 时
-SysTick 数 HCLK；开了则数 tick clock（LXT/2 = 16 kHz，`LOAD=16`）。固件对
-RCC 的配置不同，**两条都要真固件跑**——52x 就是靠这个发现 `refclk` 没接、
-帧循环快了 25 倍。
+56x has no 52x-style fixed HRC48/60 tick source: `drv_common.c` defines
+`SYSTICK_HIGH_PRICISION_FIXED_CLK_SUPPORT` only for 52x/57x. Without
+`BSP_PM_FREQ_SCALING`, SysTick counts HCLK; with it, SysTick counts the tick
+clock (LXT/2 = 16 kHz, `LOAD=16`). The firmware configures RCC differently, so
+**both must run on real firmware** — this is how 52x found its unconnected
+`refclk` and a frame loop 25× too fast.
 
-`sf32lb56-lcd_n16r12n1` 是 ramless LCD，SDK 的 `drv_lcd.c` 禁止
-`BSP_USING_RAMLESS_LCD` 和 `BSP_PM_FREQ_SCALING` 同时打开；而
-`BSP_USING_PM` 打开后空闲线程会进 standby，模型还没实现 sleep/wake，tick
-会冻在 `sifli_standby_handler`。所以用 `hello_world`，把 tick 分支单独
-打开、不启用 PM 框架——验的是 tick clock 这条链，不是 PM 睡眠。
+`sf32lb56-lcd_n16r12n1` is a ramless LCD, and the SDK's `drv_lcd.c` forbids
+`BSP_USING_RAMLESS_LCD` and `BSP_PM_FREQ_SCALING` together; with `BSP_USING_PM`
+on, the idle thread enters standby, the model does not implement sleep/wake, and
+the tick freezes in `sifli_standby_handler`. So use `hello_world` with the tick
+branch enabled alone and the PM framework off — what is verified is the tick
+clock chain, not PM sleep.
 
 ```bash
 rm -rf /tmp/tick56-hclk /tmp/tick56-ref
@@ -369,8 +405,8 @@ cp -a <SDK>/example/get-started/hello_world/rtt /tmp/tick56-hclk
 cp -a <SDK>/example/get-started/hello_world/rtt /tmp/tick56-ref
 echo '# CONFIG_BSP_USING_LCD is not set' >> /tmp/tick56-hclk/project/proj.conf
 cp /tmp/tick56-hclk/project/proj.conf /tmp/tick56-ref/project/proj.conf
-# ref 那份打开 tick 分支和 BTIM1（HAL_Delay_us 要用；缺失会在
-# hal_delay_us_timer_init 里断言）
+# the ref build enables the tick branch and BTIM1 (needed by HAL_Delay_us; without
+# it hal_delay_us_timer_init asserts)
 echo 'CONFIG_BSP_USING_BTIM1=y' >> /tmp/tick56-ref/project/proj.conf
 sed -i 's/^#endif$/#define BSP_PM_FREQ_SCALING 1\n\n#endif/' \
     /tmp/tick56-ref/project/rtconfig_project.h
@@ -384,29 +420,31 @@ cp /tmp/tick56-hclk/project/build_*/main.elf ~/build-sifli-fw/tick56-hclk/
 cp /tmp/tick56-ref/project/build_*/main.elf ~/build-sifli-fw/tick56-refclk/
 ```
 
-`verify-sifli.sh` 第 13 项从符号表读 `rt_tick`，墙钟 3 秒前后各读一次：
-两路都应约 3000 拍。它还用 `hal_delay_us_timer` 符号确认 ref 那份真的编进了
-FREQ_SCALING 分支。路径用 `SIFLI_TICK56_FW_HCLK=` /
-`SIFLI_TICK56_FW_REFCLK=` 覆盖。
+`verify-sifli.sh` item 13 reads `rt_tick` from the symbol table, once before and
+once after 3 seconds of wall clock: both paths should advance about 3000 ticks.
+It also uses the `hal_delay_us_timer` symbol to confirm that the ref build really
+compiled the FREQ_SCALING branch in. Override paths with
+`SIFLI_TICK56_FW_HCLK=` / `SIFLI_TICK56_FW_REFCLK=`.
 
-#### `example_ezip` 用例 —— co-engine（EZIP 解压直接喂 EPIC）
+#### `example_ezip` case — co-engine (EZIP decompression fed straight to EPIC)
 
-上面两个例子都**不走**这条配对：`example/hal/ezip` 只做
-`HAL_EZIP_OUTPUT_AHB`，`example/hal/epic` 的图层全是 `EPIC_COLOR_RGB565`
-（`src/main.c:109/125/146`）。真正走到 `EPIC_ConfigEzipDec` 的是
-`example/hal_example` 里的 `example_ezip` 用例——`fg_img.color_mode =
-EPIC_COLOR_EZIP`，而且它**自带期望资产、逐像素比对**（`cmp_data()`），
-画错一个像素就过不去。
+Neither example above takes this pairing: `example/hal/ezip` only does
+`HAL_EZIP_OUTPUT_AHB`, and every layer in `example/hal/epic` is
+`EPIC_COLOR_RGB565` (`src/main.c:109/125/146`). What really reaches
+`EPIC_ConfigEzipDec` is the `example_ezip` case in `example/hal_example` —
+`fg_img.color_mode = EPIC_COLOR_EZIP` — and it **carries an expected asset and
+compares pixel by pixel** (`cmp_data()`), so one wrong pixel fails it.
 
 ```bash
 cd <SDK>/example/hal_example/project
 scons --board=sf32lb52-lcd_a128r16_hcpu -j8
 ```
 
-这个工程是个 utest 容器，`main()` 只挂机，用例从串口敲进去。**stdin 那头要一直
-开着**（用 FIFO，别让 chardev 在 EOF 上被摘掉）。注意**它的提示符是 `msh >`，
-不是 `msh />`**——提示符来自 `finsh_get_prompt()`，两个固件给的不一样，照抄
-hello_world 那条会一直等下去：
+This project is a utest container; `main()` just idles and cases are typed on
+serial. **stdin must stay open** (use a FIFO; do not let the chardev be removed
+on EOF). Note that **its prompt is `msh >`, not `msh />`** — the prompt comes
+from `finsh_get_prompt()`, the two firmwares differ, and copying hello_world's
+wait will wait forever:
 
 ```bash
 fifo=$(mktemp -u); log=/tmp/ezip.log; mkfifo "$fifo"; exec 3<>"$fifo"
@@ -414,11 +452,11 @@ fifo=$(mktemp -u); log=/tmp/ezip.log; mkfifo "$fifo"; exec 3<>"$fifo"
     -display none -serial stdio -monitor none \
     -kernel <SDK>/example/hal_example/project/build_sf32lb52-lcd_a128r16_hcpu/main.elf \
     < "$fifo" > "$log" 2>&1 &
-# 等 "msh >" 出现（启动要几十秒）之后：
+# after "msh >" appears (boot takes tens of seconds):
 printf 'utest_run example_ezip\r\n' > "$fifo"
 ```
 
-期望：
+Expected:
 
 ```
 [----------] [ testcase ] (example_ezip) started
@@ -430,36 +468,42 @@ check done
 [==========] [ utest    ] Total: 1, Fail: 0
 ```
 
-用例跑两遍混合：整幅 88×88 @(10,5)，和裁到 40×50 的那半幅——第二遍验的正是
-窗口裁剪（`EPIC_CalcDecImgArea` 把窗口缩到可见部分）。
+The case blends twice: the whole 88×88 @(10,5), and the half clipped to 40×50 —
+the second run is exactly the window clipping check (`EPIC_CalcDecImgArea`
+shrinks the window to the visible part).
 
-**不给 `ezip-tool=` 时这一项必须干净地失败**（`Total: 1, Fail: 1`，几秒内退出），
-不能挂住。EPIC 清"EZIP 在跑"的标志只在完成回调里做、回调只在 END 时调，所以
-输出给 EPIC 的作业报错误位会把固件钉死在 `while (epic->coeng_state)`。
-这是模型必须保持的行为，见 `peripherals.md` §6.5。
+**Without `ezip-tool=` this item must fail cleanly** (`Total: 1, Fail: 1`,
+exiting within seconds), not hang. EPIC clears the "EZIP running" flag only in
+the completion callback, and the callback is only called on END, so reporting an
+error for an EPIC-output job would pin the firmware in
+`while (epic->coeng_state)`. The model must keep this behaviour; see `DESIGN.md`
+§6.5.
 
-#### `single_mode` —— co-engine 图层**带缩放**（EZIP + `SCALE_RATIO`）
+#### `single_mode` — co-engine layer **with scaling** (EZIP + `SCALE_RATIO`)
 
-上面的 `example_ezip` 用例是 1:1 的 co-engine。带缩放的那条在
-`example/rt_device/gpu/single_mode`：`scale_down_demo(multiple, 205, 208)`
-（`src/main.c:186`）把同一份 EZIP 资产按 `scale_x = scale_y = 1024 * multiple`
-缩放贴到 `buffer0`（390×450 RGB565），`main()` 依次跑 1/2/3 倍
-（`src/main.c:547-551`），每次 `drv_epic_blend()` 返回后打一行 `show lcd ...`
-——**这一行就是"`buffer0` 已经画好了"的信号**。
+The `example_ezip` case above is 1:1 co-engine. The scaled version is in
+`example/rt_device/gpu/single_mode`: `scale_down_demo(multiple, 205, 208)`
+(`src/main.c:186`) scales the same EZIP asset by
+`scale_x = scale_y = 1024 * multiple` onto `buffer0` (390×450 RGB565), and
+`main()` runs 1/2/3× in turn (`src/main.c:547-551`), printing one
+`show lcd ...` line after each `drv_epic_blend()` returns — **that line is the
+signal that `buffer0` has been drawn**.
 
 ```bash
 cd <SDK>/example/rt_device/gpu/single_mode/project
 scons --board=sf32lb52-lcd_a128r16_hcpu -j8
 ```
 
-这个例程也不打印校验和，所以还是"把 `buffer0` 从内存里读回来自己比"。难点是
-时机：`show lcd ...` 之后固件马上 `lcd_display_update()` 接着往下跑。用
-`-gdb tcp::<port> -S` 起来、盯着串口文件，看到那一行就打断冻住 vCPU，再按从
-ELF 取的符号地址读 `buffer0`。**别写死地址**——重编一次就变：
+This example does not print a checksum either, so again "read `buffer0` back from
+memory and compare". The difficulty is timing: after `show lcd ...` the firmware
+immediately calls `lcd_display_update()` and moves on. Start it with
+`-gdb tcp::<port> -S`, watch the serial file, and on seeing that line break in
+and freeze the vCPU, then read `buffer0` at the symbol address taken from the
+ELF. **Do not hard-code the address** — it changes on every rebuild:
 
 ```bash
 arm-none-eabi-nm -S <SDK>/example/rt_device/gpu/single_mode/project/build_sf32lb52-lcd_a128r16_hcpu/main.elf | grep -w buffer0
-# 604ab680 00055b18 b buffer0        （351000 字节 = 390*450*2）
+# 604ab680 00055b18 b buffer0        (351000 bytes = 390*450*2)
 ```
 
 ```bash
@@ -471,75 +515,94 @@ timeout 300 ~/build-sifli/qemu-system-arm -M sf32lb52x,ezip-tool=<SDK>/tools/png
   -kernel <SDK>/example/rt_device/gpu/single_mode/project/build_sf32lb52-lcd_a128r16_hcpu/main.elf
 ```
 
-一条 gdb RSP 客户端连着 `:45505`：`cont`，轮询 `/tmp/scale.log` 里
-`show lcd ...` 的次数（第 n 次就是 `multiple = (n - 1) % 3 + 1`，`main()` 那个
-`while(1)` 会一轮轮重来），出现后打断、读 `buffer0` 那 351000 字节——**读内存
-时 CPU 必须停住**。想顺带截 LCD 那份就发 `screendump /tmp/scale.ppm`（走
-monitor socket）；**390 像素宽时 PPM 的行距是 1172 不是 1170**。
+A gdb RSP client connects to `:45505`: `cont`, then poll `/tmp/scale.log` for the
+number of `show lcd ...` lines (the nth line means
+`multiple = (n - 1) % 3 + 1`; `main()`'s `while(1)` wraps around). When one
+appears, break, and read the 351000 bytes of `buffer0` — **the CPU must be
+stopped while reading memory**. To capture the LCD image too, send
+`screendump /tmp/scale.ppm` (through the monitor socket); **at 390 pixels wide
+the PPM stride is 1172, not 1170**.
 
-期望（**非黑**包围盒，坐标是 `buffer0` 里的绝对位置）：
+Expected (**non-black** bounding box; coordinates are absolute positions inside
+`buffer0`):
 
-| multiple | bbox | 含义 |
+| multiple | bbox | Meaning |
 |---|---|---|
-| 1 | (92,121) 205×208 | 不缩放，1:1 贴上去（co-engine 那条未变换路；**寄存器读不出这一档**，见下） |
-| 2 | (143,173) 103×104 | 整个 205×208 缩成 2× |
-| 3 | (160,191) 69×69 | 整个 205×208 缩成 3×（`BR` 由 HAL 取整成 69×69，纵向相位由 `SCALE_INIT_CFG2` = 0x1fffe 偏 1 行） |
+| 1 | (92,121) 205×208 | unscaled, pasted 1:1 (the co-engine untransformed path; **the registers cannot tell you this case**, see below) |
+| 2 | (143,173) 103×104 | the whole 205×208 scaled by 2× |
+| 3 | (160,191) 69×69 | the whole 205×208 scaled by 3× (`BR` rounded to 69×69 by the HAL, vertical phase offset by 1 row from `SCALE_INIT_CFG2` = 0x1fffe) |
 
-逐像素比法：宿主跑一次同一个 `ezip_linux` 把资产解出来（容器头给宽高，见
-`peripherals.md` §6.3），再按寄存器反算采样点对——`buffer0` 上图层
-`TL + (x, y)` 处应等于资产
-`((SCALE_INIT_X + x*SCALE_RATIO_H) >> 16, (SCALE_INIT_Y + y*SCALE_RATIO_V) >> 16)`
-处的像素。寄存器值在冻住的那一刻从 `0x50007020` 起读（TL/BR、`0x5000703c`/`:40`
-是 `SCALE_RATIO_H/V`、`0x50007114`/`:118` 是 `SCALE_INIT_CFG1/2`）。
+Pixel-by-pixel method: run the same `ezip_linux` on the host to decode the asset
+(the container header gives width and height, see `DESIGN.md` §6.3), then derive
+sample points from the registers — `buffer0` at the layer's `TL + (x, y)` should
+equal the asset at
+`((SCALE_INIT_X + x*SCALE_RATIO_H) >> 16, (SCALE_INIT_Y + y*SCALE_RATIO_V) >> 16)`.
+Read the register values from `0x50007020` at the frozen moment (TL/BR;
+`0x5000703c`/`:40` are `SCALE_RATIO_H/V`; `0x50007114`/`:118` are
+`SCALE_INIT_CFG1/2`).
 
-**`multiple = 1` 这一档不能按寄存器判。** 未变换的 co-engine 路 HAL 不碰 VL
-那几个寄存器，m1 冻住时读回的是**上一个作业的残留**（整画布，不是这次的值）；
-m2/m3 才自洽（`EXTENTS` 的 max_col/max_line = 204/207，对上 205×208 的资产）。
-所以 m1 只按内容判：包围盒 (92,121) 205×208、且与当场解出来的资产 1:1 逐像素
-相等（42640/42640）。负对照在这一档没有意义——它本来就是"1:1 原样贴"。
+**The `multiple = 1` case cannot be judged from the registers.** On the
+untransformed co-engine path the HAL does not touch the VL registers, so when m1
+is frozen they read back **leftovers from the previous job** (whole canvas, not
+this job's values); only m2/m3 are self-consistent (`EXTENTS`' max_col/max_line =
+204/207, matching the 205×208 asset). So m1 is judged by content only: bounding
+box (92,121) 205×208, pixel-identical to the asset decoded on the spot
+(42640/42640). A negative control is meaningless for this case — it is "paste
+1:1" by definition.
 
-#### `single_mode` —— **内存图层**带缩放（RGB565 + `SCALE_RATIO`）
+#### `single_mode` — **memory layer** with scaling (RGB565 + `SCALE_RATIO`)
 
-上面那节缩的是 co-engine 那条路（源是 EZIP 解出来的帧）。源换成**内存里的
-普通图层**走的是另一条代码路径，`single_mode` 里也有：`scale_memory_demo(multiple)`
-（`src/main.c:243`）把一张 270×270 的 RGB565 位图 `mask_2_data` 按
-`scale_x = scale_y = 1024 * multiple` 贴到 `buffer0`，`main()` 跑 2 倍和 3 倍
-（`src/main.c:602-604`），每轮 `drv_epic_blend()` 返回后打一行
-`scale_mem start--- N`——**这一行就是"`buffer0` 已经画好了"的信号**。
+The section above scales the co-engine path (source is the EZIP-decoded frame).
+A source that is an **ordinary memory layer** takes another code path, also
+present in `single_mode`: `scale_memory_demo(multiple)` (`src/main.c:243`) scales
+a 270×270 RGB565 bitmap `mask_2_data` by `scale_x = scale_y = 1024 * multiple`
+onto `buffer0`, and `main()` runs 2× and 3× (`src/main.c:602-604`), printing one
+`scale_mem start--- N` line after each `drv_epic_blend()` returns — **that line
+is the signal that `buffer0` has been drawn**.
 
-同一份固件、同一个 ELF，所以符号地址的取法（`nm -S` 取 `buffer0` 和
-`mask_2_data`）和起机器的方式跟上一节完全一样，只是盯的 marker 换成
-`scale_mem start--- N`。`mask_2_data` 也要从 guest 内存里读——它在 PSRAM 的
-`.data` 里，开板之后启动代码才从 flash 拷过去，**复位后立刻读是零**。
+Same firmware, same ELF, so the symbol addresses (`nm -S` for `buffer0` and
+`mask_2_data`) and the way the machine is started are exactly as in the previous
+section; only the marker changes to `scale_mem start--- N`. `mask_2_data` must
+also be read from guest memory — it is in PSRAM's `.data`, copied from flash by
+startup after boot, and **reading it right after reset gives zeros**.
 
-一次实抓的样子（`VL_EXTENTS` 的 max_col/max_line 都 = 269，源就是 270×270）：
+One captured run (`VL_EXTENTS`' max_col/max_line are both 269; the source is
+270×270):
 
-| multiple | `VL_TL_POS` | 框 | `SCALE_RATIO_H/V` | `SCALE_INIT_CFG1/2` | 框内非黑 |
+| multiple | `VL_TL_POS` | Box | `SCALE_RATIO_H/V` | `SCALE_INIT_CFG1/2` | Non-black inside box |
 |---|---|---|---|---|---|
 | 2 | (128,158) | 135×135 | 0x20000 | 0x10000 / 0x10000 | 7305 |
 | 3 | (150,180) | 90×90 | 0x30000 | 0x0 / 0x0 | 3249 |
 
-这张表只当**量级**参考，别当断言：`SCALE_INIT` 那两列尤其不要写死——它由 HAL
-按相位算出来，抓的时机不同就可能不一样。真正稳的是 `SCALE_RATIO`（2×/3×）、
-框的大小和"框内非黑"的像素数。判据也不比这些常数，一律按冻住那一刻的寄存器
-反算——常数写进断言，模型改了寄存器用法也照样"通过"。
+This table is only an **order-of-magnitude** reference, not an assertion: in
+particular do not hard-code the `SCALE_INIT` columns — the HAL computes them
+from phase, and they can differ depending on capture timing. What is stable is
+`SCALE_RATIO` (2×/3×), the box size and the "non-black inside box" count. The
+criterion does not compare against these constants either; it always derives
+from the registers at the frozen moment — constants in assertions would keep
+"passing" even after the model changes how it uses the registers.
 
-逐像素比法和上一节一样（按寄存器反算采样点），只是源图换成 `mask_2_data`。
-**这一档必须看"框内非黑"那个数**：整块画布大部分是黑的，拿 m3 的帧去顶 m2 的
-寄存器，全帧还有 0.9590，离 0.97 的门槛很近；框内非黑立刻掉到 0.0311。全帧
-那个数只用来证明框外确实是黑的。负对照（1:1 原样贴）实测 0.3866 / 0.4873。
+The pixel-by-pixel method is as above (derive sample points from the registers),
+with the source swapped for `mask_2_data`. **This case must look at the
+"non-black inside box" number**: most of the canvas is black, and feeding m3's
+frame with m2's registers still gives 0.9590 for the whole frame, close to the
+0.97 threshold, while non-black inside the box drops immediately to 0.0311. The
+whole-frame number only proves the outside is really black. The negative control
+(paste 1:1) measures 0.3866 / 0.4873.
 
-#### `example/rt_driver` —— 整条显示链路
+#### `example/rt_driver` — the whole display chain
 
-前面几项各钉一个环节；这一项走完整条**显示**链路：HAL 读数 → 驱动认屏 → PSRAM
-落点 → LCDC 出帧。跑法见下面 ③（它就是要 SDL 的那个固件），这里记**答案**。
+The items above each pin one link; this one runs the whole **display** chain: HAL
+readback → driver recognises the panel → PSRAM placement → LCDC frame output.
+How to run it is in ③ below (it is the firmware that needs SDL); this section
+records **the answers**.
 
 ```bash
 cd <SDK>/example/rt_driver/project
 scons --board=sf32lb52-lcd_a128r16_hcpu -j8
 ```
 
-串口三行，各钉一个独立环节（`\r\n` 已省）：
+Three serial lines, each pinning an independent link (`\r\n` omitted):
 
 ```
 CO5300_ReadID 0x331100
@@ -547,47 +610,56 @@ Lcd info w:390, h450, bits_per_pixel 16, draw_align:2
 Fill framebuffer addr=0x60400000, w=390, h=450, size=351000(Bytes)
 ```
 
-| 那行 | 证明 | 出处 |
+| Line | Proves | Source |
 |---|---|---|
-| `CO5300_ReadID 0x331100` | LCDC 读数通路通 + 面板真的挂上了 | `co5300.c:295` |
-| `Lcd info w:390, h450, …` | 驱动认出了屏 | `rt_driver/src/main.c:330` |
-| `Fill framebuffer addr=0x…` | PSRAM 映射对，固件在刷屏 | `main.c:353` |
+| `CO5300_ReadID 0x331100` | LCDC readback path works + the panel is really attached | `co5300.c:295` |
+| `Lcd info w:390, h450, …` | the driver recognised the panel | `rt_driver/src/main.c:330` |
+| `Fill framebuffer addr=0x…` | PSRAM is mapped right and the firmware is refreshing | `main.c:353` |
 
-两个容易看错的点：
+Two easy misreads:
 
-- **`h450` 没有冒号**——固件自己的格式串（`"h%d"`）就是这样，不是你眼花。
-- **`size=351000` = 390 × 450 × 2**（RGB565）。`main.c:286` 那句注释写着"PSRAM 板上
-  用 RGB888"是**过期的**，两个 `#ifdef` 分支的 `#define` 其实都是 RGB565——别信
-  注释，看 `FB_PIXEL_BYTES`。
-- `addr` 是**链接期**定的，随板和链接脚本走（dpi-hdk 落在 `0x62040000`，a128r16
-  是 `0x60400000`），落在 PSRAM 区（`0x60000000`–`0x63000000`）就对。要从 ELF 里
-  核：`arm-none-eabi-nm <elf> | grep framebuffer`。
+- **`h450` has no colon** — that is the firmware's own format string (`"h%d"`),
+  not a typo on your side.
+- **`size=351000` = 390 × 450 × 2** (RGB565). The comment at `main.c:286`
+  saying "PSRAM boards use RGB888" is **stale**; both `#ifdef` branches'
+  `#define`s are actually RGB565 — do not trust the comment, read
+  `FB_PIXEL_BYTES`.
+- `addr` is fixed at **link time** and varies with board and link script
+  (dpi-hdk lands at `0x62040000`, a128r16 at `0x60400000`); as long as it is in
+  the PSRAM range (`0x60000000`–`0x63000000`) it is fine. Check it from the ELF:
+  `arm-none-eabi-nm <elf> | grep framebuffer`.
 
-之后**每 3 秒**重复一行 `Fill framebuffer`，另有**每 5 秒**一行 `__main loop__`
-（主循环的存活信号）。这两个周期是时间基准的判据，见 `peripherals.md` §3；
-tick 坏掉时帧长会拉到几十秒。
+After that, `Fill framebuffer` repeats **every 3 seconds**, and `__main loop__`
+appears **every 5 seconds** (the main loop's liveness signal). Those two periods
+are the timebase criterion; see `DESIGN.md` §3. With a broken tick the frame
+period stretches to tens of seconds.
 
-屏幕是整屏换帧、七帧循环（`main.c:354-361`），顺序是答案的一部分：
+The screen changes the whole frame and cycles through seven frames
+(`main.c:354-361`), and the order is part of the answer:
 
-| 帧 | 画面 |
+| Frame | Picture |
 |---|---|
-| 0 | 8 段横向渐变彩条 |
-| 1 | 纵向灰度渐变 |
-| 2–6 | 纯红 → 绿 → 蓝 → 白 → 黑 |
+| 0 | 8-segment horizontal colour-bar gradient |
+| 1 | vertical grey gradient |
+| 2–6 | solid red → green → blue → white → black |
 
-没有窗口时用 `screendump` 取证（③ 的排查表最后两行分别对应 GTIMR 和 tick clock）。
-**注意 PPM 的行距不是 `宽 × 3`**，390 像素时是 1172——见 §5，按 1170 解会从第二行
-起逐行错位。
+With no window, use `screendump` for evidence (the last two rows of ③'s
+diagnostic table correspond to GTIMR and the tick clock). **Note that the PPM
+stride is not `width × 3`**: at 390 pixels it is 1172 — see §5; decoding it as
+1170 is misaligned from the second row on.
 
-取一整轮循环：每 1.5 秒一张、连取 16 张，正好盖住 7 帧 × 3 秒 = 21 秒。**判据是
-顺序**（0→6 再回到 0），不是单张长什么样——tick 坏着的时候帧长会被拉到 70 多秒，
-1.5 秒的间隔根本追不上，取样顺序是乱的。顺带：每帧占两张是这个取样的自然结果，
-不是画面在抖。
+Capture one full cycle: one shot every 1.5 seconds, 16 in a row, exactly covering
+7 frames × 3 seconds = 21 seconds. **The criterion is the order** (0→6 then back
+to 0), not what any single shot looks like — with a broken tick the frame period
+stretches past 70 seconds, 1.5-second sampling cannot keep up, and the sampled
+order is scrambled. Incidentally, two shots per frame is a natural result of that
+sampling, not the picture flickering.
 
-### ③ 看画面
+### ③ Looking at the picture
 
-**必须带 `-device sifli-lcd-panel`**，否则 LCDC 不知道该画多大、驱动也认不出屏
-（固件打 `unknow lcd!`，屏幕黑但不崩）：
+**`-device sifli-lcd-panel` is required**, otherwise LCDC does not know how big
+to draw and the driver does not recognise the panel (the firmware prints
+`unknow lcd!`, and the screen is black but nothing crashes):
 
 ```bash
 ~/build-sifli/qemu-system-arm -M sf32lb52x -device sifli-lcd-panel -display sdl \
@@ -595,18 +667,20 @@ tick 坏掉时帧长会拉到几十秒。
     -kernel <SDK>/example/rt_driver/project/build_sf32lb52-lcd_a128r16_hcpu/main.elf
 ```
 
-WSL 里 `DISPLAY=:0` 由 WSLg 提供，不用额外配置。换屏是换命令行，不改 QEMU：
+In WSL, `DISPLAY=:0` is provided by WSLg with no extra configuration. Changing
+the panel is changing the command line, not QEMU:
 
 ```bash
 -device sifli-lcd-panel,id=0x60834200,width=480,height=272
 ```
 
-#### hal/epic 也送屏，而且走的是另一条路
+#### hal/epic also sends to the screen, by a different path
 
-`example/hal/epic` 混完把 `buffer2` 交给 `lcd_display_update()`。它到的不是上面
-这条 `draw_rect`，而是 `draw_rect_async`——SDK 里那个函数不直接碰 LCDC，只往
-LCD task 的消息队列塞一条 `LCD_MSG_DRAW_RECT_ASYNC`（`drv_lcd.c:1824`），由任务
-稍后处理。所以它同时压到了 rt-thread 的 task/消息队列这一层，而不只是寄存器。
+`example/hal/epic` hands `buffer2` to `lcd_display_update()` after blending. It
+does not arrive at `draw_rect` above but at `draw_rect_async` — that SDK function
+does not touch LCDC directly; it posts an `LCD_MSG_DRAW_RECT_ASYNC` message to
+the LCD task's queue (`drv_lcd.c:1824`), which the task handles later. So it
+also exercises rt-thread's task/message-queue layer, not just registers.
 
 ```bash
 cd <SDK>/example/hal/epic/project
@@ -617,30 +691,37 @@ scons --board=sf32lb52-lcd_a128r16_hcpu -j8
     -kernel <SDK>/example/hal/epic/project/build_sf32lb52-lcd_a128r16_hcpu/main.elf
 ```
 
-窗口里是静止画面（`main()` 只混一次，之后 `while(1) rt_thread_mdelay(1000)` 空转），
-串口先 `HAL_EPIC_Init ok`、之后每送一次屏一句 `draw_rect_async called`。**先看重叠
-区**：前景蓝 x=[50,199] y=[50,149] 和背景红 x=[100,249] y=[100,199] 相交的那块
-x=[100,199] y=[100,149] 应当是**偏暗的紫**，不是纯蓝也不是纯红。三块颜色互不相同
-才说明图层位置和叠加顺序都对，采样值见 §2② 那张表。像素对不对那一半仍由第 11 项
-自动比，这里看的是它自己能不能把画面送出去。
+The window shows a still picture (`main()` blends once, then idle-loops
+`while(1) rt_thread_mdelay(1000)`); serial first shows `HAL_EPIC_Init ok`, then
+one `draw_rect_async called` per screen update. **Look at the overlap first**:
+the region where foreground blue x=[50,199] y=[50,149] meets background red
+x=[100,249] y=[100,199], i.e. x=[100,199] y=[100,149], should be a **dark
+purple**, neither pure blue nor pure red. Only when the three regions differ is
+the layer placement and blend order right; the sample values are in ②'s table.
+Whether the pixels are right is still checked automatically by item 11; what is
+observed here is whether it can send the picture out at all.
 
-上面 rt_driver 那条看不到画面时按这个顺序查：`-display none` 下 `screendump`
-有没有内容（第 8 项就是自动化的这一条）→ 串口有没有 `CO5300_ReadID 0x331100`
-→ 有没有 `Fill framebuffer addr=`。三者依次对应读数路径、`-device` 有没有给、
-固件有没有真的在刷屏。（hal/epic 的串口是另一套字，见上。）
+If the rt_driver line above shows no picture, check in this order: does
+`screendump` have content under `-display none` (item 8 automates this) → does
+serial show `CO5300_ReadID 0x331100` → does it show
+`Fill framebuffer addr=`. The three correspond to the readback path, whether
+`-device` was given, and whether the firmware is really refreshing. (hal/epic's
+serial output is the other set of lines, above.)
 
-还有两种**跟 LCD 无关**的坏法，症状却长在屏幕上，`-d guest_errors` 里一条
-LCDC/QSPI 的报错都没有：
+There are two more **LCD-unrelated** failures whose symptoms appear on the
+screen, with not one LCDC/QSPI error under `-d guest_errors`:
 
-| 症状 | 原因 |
+| Symptom | Cause |
 |---|---|
-| 串口停在 `msh />`，`__main loop__` 一行不出，截图全黑 | `HAL_GetTick()` 冻住了——GTIMR 没做成自由计数器，每个 HAL 超时都变成死循环 |
-| 三行都有、屏幕也真在换帧，但**慢得离谱** | SysTick 的时钟源不对——tick clock 没接到 `refclk`，或频率没用 `clock_update_hz()` 发出去 |
+| serial stops at `msh />`, not a `__main loop__` line, screenshots all black | `HAL_GetTick()` is frozen — GTIMR is not a free counter, and every HAL timeout becomes an infinite loop |
+| all three lines appear and the screen really changes frames, but **absurdly slowly** | SysTick's clock source is wrong — the tick clock is not connected to `refclk`, or the frequency was not published with `clock_update_hz()` |
 
-两种都见 `peripherals.md` §3。前两种和这两种都是**静默失败**：固件不崩、刷屏
-线程不卡，只是屏幕不对——所以那三行必须显式对，不能凭"没报错"判过。
+Both are in `DESIGN.md` §3. These and the previous two are all **silent
+failures**: the firmware does not crash and the refresh thread does not stall;
+the screen is just wrong — so those three lines must be checked explicitly and
+"no error" is not a pass.
 
-### ④ 代码格式
+### ④ Code style
 
 ```bash
 cd ~/code/sifli-qemu
@@ -648,16 +729,17 @@ perl scripts/checkpatch.pl --no-tree --file $PWD/hw/arm/sifli-sf32lb52x.c
 perl scripts/checkpatch.pl --no-tree --file $PWD/include/hw/arm/sf32lb52x.h
 ```
 
-期望各自以这句收尾：
+Each should end with:
 
 ```
 ... has no obvious style problems and is ready for submission.
 ```
 
-`--no-tree` 必须加——这棵树不是 kernel tree，不加会被 `top_of_kernel_tree` 挡下。
+`--no-tree` is required — this is not a kernel tree, and without it
+`top_of_kernel_tree` stops you.
 
-**文件名要给绝对路径（或者任何带 `/hw/` 的路径）。** checkpatch 里有按 `$realfile`
-匹配的规则，比如
+**The filename must be an absolute path (or any path containing `/hw/`).**
+checkpatch has rules matching on `$realfile`, for example
 
 ```perl
 if ($realfile =~ /.*\/hw\/.*/ && $line =~ /\bqemu_bh_new(_guarded)?\s*\(/) {
@@ -665,357 +747,617 @@ if ($realfile =~ /.*\/hw\/.*/ && $line =~ /\bqemu_bh_new(_guarded)?\s*\(/) {
 }
 ```
 
-相对路径 `hw/dma/sifli-dma.c` 里**没有** `/hw/` 这个子串（它以 `hw/` 开头，前面
-没有斜杠），规则不触发，报出来的是 0 errors——**假通过**；用相对路径查
-`qemu_bh_new()` 就会漏掉。
+The relative path `hw/dma/sifli-dma.c` does **not** contain `/hw/` (it starts
+with `hw/`, with no slash before it), so the rule never fires and the report is
+0 errors — **a false pass**; checking `qemu_bh_new()` through a relative path
+misses it.
 
-`verify-sifli.sh` 第 3 项已经改成传绝对路径了。
+`verify-sifli.sh` item 3 has been changed to pass absolute paths.
 
-**最常见的两条**：
-- `ERROR: New file '...' requires 'SPDX-License-Identifier'` —— 新 `.c`/`.h` 必须有 SPDX 头
-- `WARNING: Block comments use a leading /* on a separate line` —— QEMU 要求多行块注释的
-  `/*` 和 `*/` **各占一行**（不能写成 `/* 正文… */`）
+**The two most common messages**:
+- `ERROR: New file '...' requires 'SPDX-License-Identifier'` — new `.c`/`.h` files
+  must have an SPDX header
+- `WARNING: Block comments use a leading /* on a separate line` — QEMU requires
+  the `/*` and `*/` of a multi-line block comment to be **on their own lines**
+  (not `/* text… */`)
 
-**写寄存器掩码时别用 SDK 的 `_Pos`/`_Msk` 命名。** SDK 的头文件长这样：
+**Do not use the SDK's `_Pos`/`_Msk` naming for register masks.** The SDK headers
+look like this:
 
 ```c
 #define EPIC_L0_CFG_ALPHA_Pos   5
 #define EPIC_L0_CFG_ALPHA_Msk   (0xff << 5)
 ```
 
-`ALPHA_Pos` 这类名字会被 checkpatch 认成**类型名**——它的 `$typeTypedefs` 里有
-一条驼峰启发式 `[A-Z][A-Z\d_]*[a-z][A-Za-z\d_]*`（大写串后面跟小写字母），
-SDK 的名字正好都长这样。结果 `(cfg >> EPIC_L0_CFG_ALPHA_Pos) & 0xff` 会被
-当成"类型后面跟了个 `&`"：
+Names such as `ALPHA_Pos` are treated as **type names** by checkpatch — its
+`$typeTypedefs` includes a CamelCase heuristic
+`[A-Z][A-Z\d_]*[a-z][A-Za-z\d_]*` (an uppercase run followed by a lowercase
+letter), which is exactly what SDK names look like. As a result
+`(cfg >> EPIC_L0_CFG_ALPHA_Pos) & 0xff` is read as "a type followed by `&`":
 
 ```
 ERROR: space prohibited after that '&' (ctx:WxW)
 ```
 
-**是假报错，而且只在这一种写法上出现**：checkpatch 的 `)` 会把
-`@av_paren_type` 弹掉，但**只在弹出的值不是 `'_'` 时才重置 `$type`**，所以
-括号里的最后一个 token 决定了括号外的类型判断。QEMU 自己的宏全是大写，踩不到。
+**It is a false positive, and only in this one form**: checkpatch's `)` pops
+`@av_paren_type`, but **only resets `$type` when the popped value is not `'_'`**,
+so the last token inside the parentheses decides the type test outside them.
+QEMU's own macros are all uppercase and never hit it.
 
-照 SDK 的移位掩码约定写就能绕开——`_Msk` 定义成**已经移好位**的：
+Following the SDK's shift-mask convention avoids it — `_Msk` is defined
+**already shifted**:
 
 ```c
 #define EPIC_L0_CFG_ALPHA_Pos   5
 #define EPIC_L0_CFG_ALPHA_Msk   (0xffu << 5)
-/* 取值一律 (v & Msk) >> Pos */
+/* always extract as (v & Msk) >> Pos */
 ```
 
-`Msk` 以大写 `M` 开头但不是"大写串+小写"的形状，不触发启发式。两种写法结果
-一样，SDK 的头文件本身就是这个约定。
+`Msk` starts with an uppercase `M` but is not "uppercase run + lowercase", so it
+does not trigger the heuristic. Both forms produce the same result, and the SDK
+headers already follow this convention.
 
-### ⑤ 属性生效
+### ⑤ Properties take effect
 
 ```bash
-# 默认 0x10000000：验收板把代码拷进 MPI1 PSRAM，在 CBUS 视图上执行
+# default 0x10000000: the verification board copies code into MPI1 PSRAM and executes from the CBUS view
 ./qemu-system-arm -M sf32lb52x -nographic -kernel <a128r16 fw.elf>
-# MPI2 NOR 启动（n16r8）：代码链接在 0x12020000，MPI1 仍是 PSRAM
+# MPI2 NOR boot (n16r8): code links at 0x12020000, MPI1 is still PSRAM
 ./qemu-system-arm -M sf32lb52x,flash-base=0x12020000,flash-size=0x700000,psram-size=0x800000 \
     -nographic -kernel <n16r8 fw.elf>
 ./qemu-system-arm -M sf32lb52x,flash-size=0x800000 -nographic -kernel <fw.elf>
-# MPI1 接 NOR（只读 XIP）而不是验收板的 PSRAM 时
+# when MPI1 is NOR (read-only XIP) rather than the verification board's PSRAM
 ./qemu-system-arm -M sf32lb52x,mpi1-psram=off -nographic -kernel <fw.elf>
 ```
 
-n16r8 这条路径用 SDK 的 `example/get-started/hello_world/rtt`（`sf32lb52-lcd_n16r8`
-构建）验过：串口打印 `Hello world3!` 并进 `msh />`。它是 verify 的第 9b 项，
-固件路径由 `SIFLI_N16R8_FW` 指定（默认 `~/code/sifli-sdk` 下的构建目录）。
+The n16r8 path was verified with the SDK's
+`example/get-started/hello_world/rtt` (built for `sf32lb52-lcd_n16r8`): serial
+prints `Hello world3!` and reaches `msh />`. It is verify item 9b, and the
+firmware path is set by `SIFLI_N16R8_FW` (defaulting to a build directory under
+`~/code/sifli-sdk`).
 
-### ⑥ 提交完整性
+### ⑥ Commit integrity
 
 ```bash
 cd ~/code/sifli-qemu
-git ls-files --eol hw/arm/Kconfig hw/arm/meson.build   # 期望 i/lf w/lf
-git diff --stat                                        # 应只剩自己的改动
+git ls-files --eol hw/arm/Kconfig hw/arm/meson.build   # expect i/lf w/lf
+git diff --stat                                        # only your own changes should remain
 git log -1 --format="%h  %an <%ae>"
 git log -1 --format=%B | grep -E "^(Signed-off-by|Co-Authored-By)"
 ```
 
-`Signed-off-by:` 的邮箱**必须和 author 一致**，否则 CI 的 `check-dco` 直接失败。
+The `Signed-off-by:` email **must match the author**, otherwise CI's `check-dco`
+fails outright.
 
-### ⑦ 手表整机回归（lvgl/watch）
+### ⑦ Whole-device watch regression (lvgl/watch)
 
-PR #1 的验收对象是 `example/multimedia/lvgl/watch`（v8），它一次盖住字体、
-EZIP 调色板、EPIC 图层变换、LCDC 帧路径和触控。构建两块 52x 板：
+PR #1's acceptance target is `example/multimedia/lvgl/watch` (LVGL v8): freetype
+fonts, EZIP palettes, EPIC layer transforms and scaling, the LCDC frame path and
+touch in one run. The same **source-unmodified** firmware must boot to the main
+menu and finish its transition animation on all four machines, and
+`notes/verify-sifli.sh`'s `[19]` is the automatic entry for all four series.
 
-四系列的自动化入口、失败现场和设计取舍见
-`notes/watch-regression-design.md`；本节只记 52x 板的手工过程。
+Per the user's 2026-12-06 instruction, all four series use LCD boards:
 
-四系列都能到 `Trans-anim finish`（58x 用板级默认双核构建）。自动入口是
-verify 的 `[19]`，四个固件路径用 `SIFLI_WATCH52_FW` / `...56...` /
-`...57...` / `...58...` 覆盖，58x 还要同一次构建的 `acpu/output/acpu.bin`。
-模型侧的设计见 `notes/peripherals.md` §12.10 和
-`notes/sf32lb58x-acpu-design.md`。
+| Series | Board (`scons --board=..._hcpu`) | Build directory |
+|---|---|---|
+| 52x | `sf32lb52-lcd_n16r8` | `build_sf32lb52-lcd_n16r8_hcpu` |
+| 56x | `sf32lb56-lcd_n16r12n1` | `build_sf32lb56-lcd_n16r12n1_hcpu` |
+| 57x | `sf32lb57-dpi-hdk_n16r8_qspi` | `build_sf32lb57-dpi-hdk_n16r8_qspi_hcpu` |
+| 58x | `sf32lb58-lcd_n16r32n1_qspi` | `build_sf32lb58-lcd_n16r32n1_qspi_hcpu` |
+
+52x/57x/58x are QSPI CO5300 (390×450) and need `-device sifli-lcd-panel`; 56x is
+a 1024×600 HTM_H070A20 RGB panel and goes through ramless
+(`BSP_USING_RAMLESS_LCD`), so **do not** attach the QSPI panel device; its
+screendump is 1024×600.
+
+The four firmware paths are overridden with `SIFLI_WATCH52_FW` / `...56...` /
+`...57...` / `...58...`; a missing one SKIPs only that series. 58x uses the
+board-default dual-core firmware and also needs the same build's
+`acpu/output/acpu.bin`; the ACPU model is in `DESIGN.md` §12.10.
+
+#### Build
 
 ```bash
 cd ~/code/sifli-sdk && source ./export.sh
 cd example/multimedia/lvgl/watch/project
-scons --board=sf32lb52-lchspi-ulp_hcpu -j8    # PR 说明里验收用的板
+scons --board=sf32lb52-lcd_n16r8_hcpu -j8
+scons --board=sf32lb56-lcd_n16r12n1_hcpu -j8
+scons --board=sf32lb57-dpi-hdk_n16r8_qspi_hcpu -j8
+scons --board=sf32lb58-lcd_n16r32n1_qspi_hcpu -j8
+```
+
+All four build directories existed on 2026-12-07; rebuild once before verifying
+rather than using old artifacts. QEMU only recognises `$HOME/build-sifli`; do not
+use the repo's `build/` or `dist/bin/`.
+
+#### Run commands
+
+Common: `E=$HOME/code/sifli-sdk/tools/png2ezip/ezip_linux`, `-display none`,
+`-serial file:...`, `-monitor unix:...,server=on,wait=off`.
+
+52x:
+
+```bash
+B=~/code/sifli-sdk/example/multimedia/lvgl/watch/project/build_sf32lb52-lcd_n16r8_hcpu
+~/build-sifli/qemu-system-arm \
+  -M "sf32lb52x,flash-base=0x12020000,flash-size=0x700000,psram-size=0x800000,ezip-tool=$E" \
+  -device sifli-lcd-panel -display none \
+  -serial file:/tmp/w52.log -monitor unix:/tmp/w52.sock,server=on,wait=off \
+  -device loader,file=$B/output/main.hcpu_flash2_img.bin,addr=0x12320000 \
+  -device loader,file=$B/output/main.hcpu_flash2_font.bin,addr=0x12420000 \
+  -kernel $B/output/main.app.bin
+```
+
+Criteria: serial shows `Trans-anim finish`; screendump 390×450, line stride 1172
+(4-byte aligned), measured 527415 bytes and 64866 non-black pixels. The manual
+52x run below measured 64867; the difference of one pixel comes from the
+capture timing at the end of the transition, **so do not treat the non-black
+pixel count as a hard criterion**.
+
+56x / 57x / 58x:
+
+```bash
+# 56x: the board ptab is PSRAM1 8 MB + PSRAM2 4 MB (0x60800000), and the machine
+# defaults to only 8 MB; without growing it, .RW_PSRAM2 has nowhere to land. The
+# panel goes through ramless, so do not attach a panel device.
+-M "sf32lb56x,psram-size=0xc00000,ezip-tool=$E" \
+  -kernel .../build_sf32lb56-lcd_n16r12n1_hcpu/output/main.bin
+
+-M "sf32lb57x,ezip-tool=$E" -device sifli-lcd-panel \
+  -kernel .../build_sf32lb57-dpi-hdk_n16r8_qspi_hcpu/main.elf
+
+# 58x's default (dual-core) firmware needs the same build's ACPU image in RAM6;
+# without it the ACPU fetches vectors from empty RAM. Details in DESIGN.md §12.10.
+-M "sf32lb58x,ezip-tool=$E" -device sifli-lcd-panel \
+  -device loader,file=.../build_sf32lb58-lcd_n16r32n1_qspi_hcpu/acpu/output/acpu.bin,addr=0x20200000 \
+  -kernel .../build_sf32lb58-lcd_n16r32n1_qspi_hcpu/output/main.bin
+```
+
+56x gives the same result with `main.elf` or `output/main.bin` (both tried).
+
+#### Manual 52x PR acceptance (lchspi-ulp / n16r8)
+
+The PR description uses `sf32lb52-lchspi-ulp_hcpu`, and also builds the n16r8
+board:
+
+```bash
+cd ~/code/sifli-sdk && source ./export.sh
+cd example/multimedia/lvgl/watch/project
+scons --board=sf32lb52-lchspi-ulp_hcpu -j8
 scons --board=sf32lb52-lcd_n16r8_hcpu -j8
 ```
 
-两块板的 flash 布局不同：lchspi-ulp 是单个 `main.bin` 放在 `0x12020000`；
-n16r8 拆成 `output/main.app.bin`（`0x12020000`）和 flash2 的
-`main.hcpu_flash2_img.bin`（`0x12320000`）、`main.hcpu_flash2_font.bin`
-（`0x12420000`），后两块用 `-device loader` 预置。跑法（以 lchspi-ulp 为例）：
+The two boards' flash layouts differ: lchspi-ulp has a single `main.bin` at
+`0x12020000`; n16r8 splits into `output/main.app.bin` (`0x12020000`) and flash2's
+`main.hcpu_flash2_img.bin` (`0x12320000`), `main.hcpu_flash2_font.bin`
+(`0x12420000`), the latter two preloaded with `-device loader`. How to run
+(lchspi-ulp as the example):
 
 ```bash
 B=~/code/sifli-sdk/example/multimedia/lvgl/watch/project/build_sf32lb52-lchspi-ulp_hcpu
 ~/build-sifli/qemu-system-arm \
-  -M "sf32lb52x,flash-base=0x12020000,flash-size=0x700000,psram-size=0x800000,ezip-tool=$HOME/code/sifli-sdk/tools/png2ezip/ezip_linux" \
+  -M "sf32lb52x,flash-base=0x12020000,flash-size=0x700000,psram-size=0x800000,ezip-tool=$E" \
   -device ft6146,id=touch,bus=i2c1,irqchip=gpio1,irq-pin=41 \
   -device sifli-lcd-panel -display none \
   -serial file:/tmp/watch.log -monitor unix:/tmp/watch.sock,server=on,wait=off \
   -kernel $B/main.bin
 ```
 
-等串口出现 `Trans-anim finish` 再发 `screendump /tmp/watch.ppm` 给 monitor
-socket。截出来的 PPM 每行按 4 字节对齐（390 像素 = 1170 字节，行距 1172），
-按 3 字节/像素直接读会错位。
+Wait for `Trans-anim finish` on serial, then send `screendump /tmp/watch.ppm` to
+the monitor socket. Each PPM row is 4-byte aligned (390 pixels = 1170 bytes,
+stride 1172); reading it as 3 bytes per pixel is misaligned.
 
-判据和结果：主菜单（时钟、邮件、天气、闹钟图标 + 大号中文）出现，串口没有
-assert/panic，freetype 字体和 0x13 调色板图标都正常；`-device ft6146` 的
-坐标是板级接线（lchspi-ulp 是 i2c1/PA41），不接它触控驱动会打
-`bus err:1, xfer:0/2 ... reset and send 9 clks` 然后继续（NACK 在地址阶段
-就返回错误），不影响显示。两块板的截图逐字节相同（64867 个非黑像素，
-0 像素差）。PR 里"和真机差 0.84%"需要真机截图，本地没有参考图，跑不出来。
+Criteria and result: the main menu appears (clock, mail, weather and alarm icons
+plus large Chinese text), serial has no assert/panic, and the freetype fonts and
+0x13 palette icons are correct; `-device ft6146`'s coordinates follow the board
+wiring (lchspi-ulp is i2c1/PA41), and without it the touch driver prints
+`bus err:1, xfer:0/2 ... reset and send 9 clks` and continues (NACK fails at the
+address phase), without affecting display. The two boards' screenshots are
+byte-identical (64867 non-black pixels, 0 pixels different). The PR's "0.84%
+different from the real board" needs a real-board screenshot; there is no local
+reference image, so it cannot be reproduced here.
 
-lchspi-ulp 的充电器 AW32001 挂在 i2c2 上，模型里没有这颗从机。I2C 模型在
-地址 NACK 时只报 `BED`、不报 `TE`（`peripherals.md` §10.1），固件立刻走完
-错误路径继续，所以**不需要给它挂设备**。这块板开机到主菜单约 4.5 秒，和
-n16r8 的 3–6 秒相当。
+lchspi-ulp's AW32001 charger is on i2c2 and is not modelled. The I2C model
+reports only `BED`, not `TE`, on an address NACK (`DESIGN.md` §10.1), the
+firmware immediately takes the error path and continues, so **no device needs to
+be attached**. This board boots to the main menu in about 4.5 seconds, comparable
+to n16r8's 3–6 seconds.
 
----
+#### State (2026-12-07): all four series reach `Trans-anim finish`
 
-## 3. 一条命令跑完
+**52x.** Passes. Screendump 390×450 (527415 bytes), non-black pixels between 64k
+and 66k, varying with capture timing.
 
-上面每一项都是 `notes/verify-sifli.sh` 里的一个检查项：
+**56x.** Two root causes, both model gaps:
+
+1. `FT_Init_FreeType` returns -1. The SDK's prebuilt `libTiny_font_gcc.a` reads
+   `0x4000b000+4` (HPSYS_CFG.IDR) and `0x5000b000+4` at `FT_Init_FreeType`, masks
+   with `0xfff00000` and compares against `0xc2000000`, returning -1 on a
+   mismatch. 56x's IDR reset value used to be only `0x00000707`, with SID (bits
+   31:24) = 0; changing it to `0xc2000707`, as on 52x/57x/58x, made font
+   initialisation pass.
+2. Then it stalled in `partial_done_cb`. 56x's 1024-wide DPI_AUX mode occupies
+   EXTDMA, and `drv_lcd_fb.c` clears `use_extdma` when
+   `LCD_HOR_RES_MAX`(1024) > `LCDC_DPI_MAX_WIDTH`(512), so a full-frame
+   continuous flush takes the AES bypass copy (`drv_aes_copy_async`), whose
+   completion callback depends on `AES_IRQn` (67). The 56x machine had no AES
+   device, so the copy never completed. Adding `TYPE_SIFLI_AES` (base
+   `0x4000d000`, IRQ 67) got past the transition.
+
+Acceptance: serial reaches `Trans-anim finish`; screendump 1024×600, 1843216
+bytes, about 250k non-black pixels; no panel device attached (ramless DPI).
+
+**57x.** The root cause was not LCDC EOF but the AES flush copy not completing
+(57x has no EXTDMA, and `drv_lcd_fb.c` takes the AES bypass too). After adding
+the `sifli-aes` model it passed `partial_done_cb` and reached `Trans-anim
+finish`. Screendump 390×450, within the RGB444 quantisation tolerance of the 52x
+reference pixel by pixel.
+
+**58x.** Single-core (a temporary `CONFIG_DRV_EPIC_NEW_API_SINGLE_CORE=y` build)
+passes: serial reaches `Trans-anim finish`, screendump 390×450, layout identical
+to 52x and colours within RGB444 quantisation.
+
+Three model gaps:
+
+1. Modelling EXTDMA only as a compression engine is not enough: `drv_lcd_fb.c`
+   also uses it for ordinary memcpy (`EXT_DMA_START_ASYNC`), completing through
+   EXTDMA's interrupt (77); the ramless device needs a second IRQ line and
+   `CNDTR` reaching zero.
+2. The LVGL framebuffer is compressed: `CMPRSR` gives width/group count and
+   `CMPRNDTR` counts 32-bit words; each 390-pixel row compresses to 588 bytes
+   (RGB444, four pixels in six bytes). LCDC decompresses in the same format when
+   `LAYER0_DECOMP` is on.
+3. 58x's EPIC has no `COENG_CFG`: each layer declares its pixels come from EZIP
+   with `CFG.EZIP_EN` (bit31), and `MISC_CFG.EZIP_SEL` selects the decoder. The
+   model only knew 52x/56x/57x's global `COENG_CFG`, read the EZIP compressed
+   stream as ARGB8888, and the icon and text areas were therefore noise.
+
+The board-default `DUAL_CORE_HCPU` build also runs end to end: RAM6–9,
+`RSTR2.ACPU` release, MAILBOX1, and EPIC/EZIP interrupt fan-out are all in the
+`sf32lb58x` machine; the module checks qtest `[19f]`/`[19g]`/`[19h]` and verify
+`[8c]` pass; the default dual-core watch reaches `Trans-anim finish`, with a
+screenshot pixel-identical to single-core 58x. The last gap fixed here was that
+EZIP's completion interrupt went only to HCPU: a render list with a co-engine
+layer returned early from the EPIC callback, and ACPU could not receive that
+interrupt. All four series now run automatically under `verify-sifli.sh`'s
+`[19]`; the ACPU design is in `DESIGN.md` §12.10.
+
+#### Design choices and results
+
+**D1 (57x/56x) LCD framebuffer completion path**: model the copy engine and its
+completion interrupt as hardware, rather than faking `EVENT_WRITE_DONE` in the
+machine. Result: 57x's flush does not use LCDC EOF but `drv_lcd_fb.c`'s AES
+bypass copy; 56x's full-frame flush also uses AES (the EXTDMA branch is not
+compiled into that build). Both series pass `partial_done_cb` through
+`sifli-aes`'s DONE interrupt. 56x's ramless PTC/DPI is still the drawing path and
+was not bypassed.
+
+**D2 (56x) ramless write path**: `FT_Init_FreeType: -1` has nothing to do with
+the heap or write path; the prebuilt font library reads HPSYS_CFG.IDR's SID bits.
+Fixing IDR's reset value is enough. Only after fonts worked did the second gap
+(AES copy) appear; see D1. The earlier assumption "the write path steps on FT's
+heap" was falsified.
+
+**D3 (58x) ACPU**: the single-core build unblocked the UI path first, and
+acceptance returned to the board-default `DUAL_CORE_HCPU` build. ACPU's second
+M33, RAM6–9, Mailbox/IPC, and EPIC/EZIP interrupt fan-out are modelled as
+described in `DESIGN.md` §12.10; the default dual-core watch reaches `Trans-anim
+finish`. EZIP's fan-out was the last gap found during bring-up: its completion
+callback releases ACPU's render semaphore, and a line going only to HCPU hangs
+in `wait_hw_done()`.
+
+**D4 (verification item)**: `verify-sifli.sh`'s `[19]` is the automatic entry for
+all four series. The four firmware paths are overridden with `SIFLI_WATCH52_FW` /
+`...56...` / `...57...` / `...58...`; a missing one SKIPs only that series.
+Assertions: serial `Trans-anim finish`, no assert/panic, screendump dimensions
+and a non-black pixel floor, and exact colours in several solid regions;
+the capture happens 1 second after the marker, when the transition has ended.
+52x/57x/58x share 390×450 sample points; 56x's ramless panel has its own. 58x
+uses the default dual-core firmware and also needs `acpu/output/acpu.bin`.
+
+**D5 (automation)**: every model gap found during bring-up has an independent
+check in qtest or verify, not a human looking at a watch screenshot: 56x IDR's
+SID in qtest `[19d]`; 56x's LCDC variant and decompression path in verify `[8b]`
+(both 56x and 58x machines run it); AES bypass completion and W1C in qtest
+`[19c]` (56x) / `[57-6]` (57x), with 56x's real flush additionally covered
+end-to-end by `[12]`; EXTDMA's compressed copy, ordinary memcpy and interrupt in
+qtest `[19b]` (56x) and `[19e]` (58x's mapping and IRQ wiring); 58x's per-layer
+`CFG.EZIP_EN` in qtest `[18b]` (with no frame the layer must be skipped, not fall
+back to reading SRC); ACPU's RAM6–9 and mailbox direction/mask in qtest
+`[19f]`/`[19g]`, EZIP's two interrupt lines in `[19h]`; the second core starting,
+and EPIC IRQ 62, EZIP IRQ 89 and mailbox IRQ 78 reaching its NVIC, in verify
+`[8c]`. All of these were mutation-tested. `[19]` is now in `verify-sifli.sh` and
+passed twice in a row on 2026-12-07 with all four board-default firmwares; it was
+itself mutation-tested: removing EZIP's ACPU output makes 58x stop producing the
+marker, and swapping LCDC decompression's R/B turns 58x's red sample blue. 56x's
+sample points do not go through `LAYER0_DECOMP` (that series' watch uses ramless
+RGB565); the decompression channel is covered by `[8b]`'s blended frame.
+
+#### How to start a new session
+
+1. Read `AGENTS.md`, `DESIGN.md` §9 (LCDC/EPIC) and §12 (cross-series
+   differences), and this section.
+2. Rebuild the four firmware images, and reproduce 52x/56x/57x and 58x
+   dual-core passing with the commands above.
+3. Run `verify-sifli.sh`'s `[19]`; when changing the model, do one mutation (for
+   example remove the mailbox ITR's ISR set or EZIP's ACPU output) to confirm the
+   check fails.
+
+#### Do not
+
+- Do not commit a `[19]` that SKIPs or fails every 56x/57x/58x series just to
+  "have a check".
+- Do not modify SDK sources; when a Kconfig/board configuration change is
+  needed, get the user's decision first and state in the document whether it is a
+  configuration deviation or a model gap.
+- Do not verify with the repo's `build/`, `dist/bin/`, or accept the
+  `qemu_cortex_m33` stub.
+- Do not turn non-black pixel counts such as 64866/64867 into hard assertions;
+  capture timing at the end of the transition differs by one pixel. Use
+  dimensions, markers and stable sample points.
+
+## 3. Everything in one command
+
+Each item above is a check in `notes/verify-sifli.sh`:
 
 ```bash
-bash notes/verify-sifli.sh                       # 默认固件
-SIFLI_REAL_FW=/path/to/main.elf bash notes/verify-sifli.sh   # 换固件
-SIFLI_REAL_FW=- bash notes/verify-sifli.sh       # 跳过固件那一项
+bash notes/verify-sifli.sh                       # default firmware
+SIFLI_REAL_FW=/path/to/main.elf bash notes/verify-sifli.sh   # different firmware
+SIFLI_REAL_FW=- bash notes/verify-sifli.sh       # skip the firmware item
 ```
 
-第 10、11 项各自要一个例程固件，路径不合适就用 `SIFLI_EZIP_FW=` / `SIFLI_EPIC_FW=`
-覆盖（`SIFLI_EZIP_TOOL=` 指宿主的 `ezip_linux`）；第 12 项要 56x 的 EPIC 固件，
-用 `SIFLI_EPIC56_FW=` 覆盖；第 15、16 项要 57x/58x 的 EPIC 固件，用
-`SIFLI_EPIC57_FW=` / `SIFLI_EPIC58_FW=` 覆盖；第 17、18 项要 57x EPD 和 58x
-DSI 固件，用 `SIFLI_EPD57_FW=` / `SIFLI_DSI58_FW=` 覆盖；第 13 项要两份 56x
-tick 固件，用 `SIFLI_TICK56_FW_HCLK=` / `SIFLI_TICK56_FW_REFCLK=` 覆盖；第 14
-项（触控）要 rt_driver 固件，用 `SIFLI_RTDRV_FW=` 覆盖。第 19 项要四份
-lvgl/watch 固件，用 `SIFLI_WATCH52_FW` / `...56...` / `...57...` /
-`...58...` 覆盖（52x 的两块 flash2 图片与主固件同目录；58x 还要同一次
-构建的 `acpu/output/acpu.bin`，可用 `SIFLI_WATCH58_ACPU_FW=` 单独覆盖）。
-固件或工具不在就整项 `[SKIP]`，不会假装通过；`[19]` 是唯一按系列分别
-SKIP 的项。
+Items 10 and 11 each need one example firmware; if the path is wrong, override
+with `SIFLI_EZIP_FW=` / `SIFLI_EPIC_FW=` (`SIFLI_EZIP_TOOL=` names the host's
+`ezip_linux`); item 12 needs the 56x EPIC firmware, overridden with
+`SIFLI_EPIC56_FW=`; items 15 and 16 need the 57x/58x EPIC firmware, overridden
+with `SIFLI_EPIC57_FW=` / `SIFLI_EPIC58_FW=`; items 17 and 18 need the 57x EPD
+and 58x DSI firmware, overridden with `SIFLI_EPD57_FW=` / `SIFLI_DSI58_FW=`;
+item 13 needs the two 56x tick firmware images, overridden with
+`SIFLI_TICK56_FW_HCLK=` / `SIFLI_TICK56_FW_REFCLK=`; item 14 (touch) needs the
+rt_driver firmware, overridden with `SIFLI_RTDRV_FW=`. Item 19 needs the four
+lvgl/watch firmware images, overridden with `SIFLI_WATCH52_FW` / `...56...` /
+`...57...` / `...58...` (52x's two flash2 images sit next to the main firmware;
+58x also needs the same build's `acpu/output/acpu.bin`, separately overridable
+with `SIFLI_WATCH58_ACPU_FW=`). A missing firmware or tool SKIPs the whole item
+rather than pretending success; `[19]` is the only item that SKIPs per series.
 
-`verify-sifli.sh` 到真实板子固件为止。模型本身另有两个脚本，都是同一个口径
-（全过退出码 0，缺资产 `[SKIP]` 不算失败）：
+`verify-sifli.sh` stops at real-board firmware. The model itself has two more
+scripts, with the same convention (exit 0 when all pass; missing assets `[SKIP]`
+is not a failure):
 
-| 脚本 | 段数 | 管什么 |
+| Script | Sections | What it covers |
 |---|---|---|
-| `notes/qtest-sifli.sh` | 374 | 按人写的值敲寄存器，查模型**读写路径**。不需要 SDK，进 CI |
-| `notes/realboard/run.sh` | 3 场景 | 真实板子固件，查 **HAL 自己算出来的寄存器**对不对。见 §2② |
+| `notes/qtest-sifli.sh` | 374 | writes registers with human-chosen values and checks the model's **read/write paths**. Needs no SDK and runs in CI |
+| `notes/realboard/run.sh` | 3 scenarios | real-board firmware, checking that **the registers the HAL computes itself** are right. See §2② |
 
 ```bash
-SIFLI_QEMU_BUILD=~/build-sifli bash notes/qtest-sifli.sh      # 全部系列
-SIFLI_QEMU_BUILD=~/build-sifli bash notes/qtest-sifli.sh 57x  # 只跑 57x
+SIFLI_QEMU_BUILD=~/build-sifli bash notes/qtest-sifli.sh      # all series
+SIFLI_QEMU_BUILD=~/build-sifli bash notes/qtest-sifli.sh 57x  # 57x only
 bash notes/realboard/run.sh
 ```
 
-`qtest-sifli.sh` 按 machine 分组：`52x`（含跨系列的 EPIC 对比）、`56x`、`57x`、
-`58x`、`all`（默认）。单系列计数是 52x 201、56x 81、57x 32、58x 68；52x/56x
-那两份含跨系列对比的 8 项，`all` 里只跑一次，合计 374。参数不认识时退出码 2。
+`qtest-sifli.sh` groups by machine: `52x` (including the cross-series EPIC
+comparison), `56x`, `57x`, `58x`, `all` (default). Per-series counts are 52x 201,
+56x 81, 57x 32, 58x 68; the 52x/56x counts include the eight cross-series
+comparison items, which `all` runs only once, totalling 374. An unrecognised
+argument exits 2.
 
-qtest 全套约 5 秒。QEMU 的 qtest 会话不认 `quit`：命令跑完后进程也不会退出。
-脚本按"发了几条命令就应收几条 `OK`"判断应答收齐，收齐后 SIGKILL（SIGTERM 在
-带 ezip-tool 的会话上要 25 秒才退）。`SIFLI_QTEST_TIMEOUT` /
-`SIFLI_QTEST_TOOL_TIMEOUT`（默认 1/30 秒）只是模型挂死时的兜底，不要改回 30/90 秒。
+The full qtest suite takes about 5 seconds. QEMU's qtest session ignores `quit`:
+the process does not exit after the commands finish. The script counts "one `OK`
+reply per command sent", and once all replies are in it SIGKILLs the process
+(SIGTERM takes 25 seconds to exit a session with an ezip-tool). `SIFLI_QTEST_TIMEOUT` /
+`SIFLI_QTEST_TOOL_TIMEOUT` (default 1/30 seconds) are only the backstop for a
+hung model; do not change them back to 30/90 seconds.
 
-二十二项检查，全部通过退出码 0，可直接进 CI：
+Twenty-two checks, exit code 0 when all pass, directly usable in CI:
 
-| # | 检查 | 性质 |
+| # | Check | Nature |
 |---|---|---|
-| 1 | 两个二进制都编出来了 | |
-| 2 | 两个二进制里 `-M help` 都能看到 sf32lb52x、sf32lb56x、sf32lb57x、sf32lb58x；56x 拒绝 `flash-base=0x10000000`；52x 拒绝 MPI1 之外的 flash 与 `mpi1-psram=off` 同用、flash 压进 MPI1、SBUS 别名压 PSRAM、基址超出 PSRAM 的 CBUS 视图，并验证 MPI2 NOR 与 MPI1 PSRAM 同时映射；57x 拒绝压进任一 PSRAM 的 `flash-base`；58x 拒绝 PSRAM1 之外的 `exec-base` 和与任一 PSRAM 视图重叠的 flash，验证 `-kernel` 经两个视图读到同一份数据，并对照 SDK 钉住 I2C4 的 IRQ=115 | |
+| 1 | both binaries built | |
+| 2 | `-M help` shows sf32lb52x, sf32lb56x, sf32lb57x and sf32lb58x in both binaries; 56x rejects `flash-base=0x10000000`; 52x rejects a flash outside MPI1 combined with `mpi1-psram=off`, flash pushing into MPI1, the SBUS alias pushing into PSRAM, and a base outside PSRAM's CBUS view, and verifies MPI2 NOR and MPI1 PSRAM mapping together; 57x rejects a `flash-base` pushing into either PSRAM; 58x rejects an `exec-base` outside PSRAM1 and a flash overlapping either PSRAM view, verifies `-kernel` reads the same data through both views, and pins I2C4's IRQ=115 against the SDK | |
 | 3 | checkpatch 0 errors 0 warnings | |
-| 4 | 工作区行尾是 LF（不是 CRLF） | |
-| 5 | 提交带 Signed-off-by 且与 author 一致 | |
-| 6 | 外设区域都映射了，寄存器读回值正确 | 结构性 |
-| 7 | 外设写路径（qtest，按系列分组） | 结构性 |
-| 8 | 画面真的出去了（写显存 + screendump 解像素） | 结构性 |
-| 8b | 56x/58x 压缩图层（LAYER0_DECOMP）解出正确颜色 | 结构性 |
-| 8c | 58x ACPU 从 RAM6 起跑，EPIC、EZIP 与 mailbox 中断进入它的 NVIC | 结构性 |
-| **9** | **真实板子固件跑到 `main()` 和 msh 提示符** | **真正的验收** |
-| **9b** | **n16r8 固件（代码在 MPI2 NOR）同样跑到 `main()` 和 msh** | **真正的验收** |
-| 10 | EZIP 例程四条解码与资产逐字节一致 | 结果正确性 |
-| 11 | EPIC 例程混合出来的像素对 | 结果正确性 |
-| 12 | 56x EPIC 例程：ramless DPI 帧画到屏上，像素对 | 结果正确性 |
-| 13 | 56x 真固件 tick 双路（HCLK / FREQ_SCALING），3 秒约 3000 拍 | 结果正确性 |
-| 14 | rt_driver 例程：注入的触摸经 **GPIO1 → NVIC 84 → ISR** 报出坐标 | 结果正确性 |
-| **15** | **57x EPIC 固件：BT_MAC/EFUSE/MPI 校准后启动，认屏并画出帧** | **真正的验收** |
-| **16** | **58x EPIC 固件：从 PSRAM1 取向量，认屏并画出帧** | **真正的验收** |
-| **17** | **57x EPD 固件：TCON 几何、L8 灰阶与延后一拍 EOF 画到屏上** | **真正的验收** |
-| **18** | **58x DSI 固件：DSI PHY 起来，DPI_IF_CONF4 几何与帧画到屏上** | **真正的验收** |
-| **19** | **lvgl/watch 四系列整机：串口到 `Trans-anim finish`，尺寸、非黑像素与采样点对** | **真正的验收** |
+| 4 | working tree line endings are LF (not CRLF) | |
+| 5 | commits carry Signed-off-by matching the author | |
+| 6 | peripheral regions are all mapped and registers read back correctly | structural |
+| 7 | peripheral write paths (qtest, grouped by series) | structural |
+| 8 | the picture really goes out (write framebuffer + decode screendump pixels) | structural |
+| 8b | 56x/58x compressed layers (LAYER0_DECOMP) decode to the right colours | structural |
+| 8c | 58x ACPU starts from RAM6; EPIC, EZIP and mailbox interrupts enter its NVIC | structural |
+| **9** | **real-board firmware reaches `main()` and the msh prompt** | **true acceptance** |
+| **9b** | **n16r8 firmware (code in MPI2 NOR) likewise reaches `main()` and msh** | **true acceptance** |
+| 10 | the EZIP example's four decodes match the assets byte for byte | result correctness |
+| 11 | the EPIC example's blended pixels are right | result correctness |
+| 12 | 56x EPIC example: the ramless DPI frame reaches the screen, pixels right | result correctness |
+| 13 | 56x real firmware, both tick paths (HCLK / FREQ_SCALING), about 3000 ticks in 3 s | result correctness |
+| 14 | rt_driver example: an injected touch reports coordinates through **GPIO1 → NVIC 84 → ISR** | result correctness |
+| **15** | **57x EPIC firmware: boots after BT_MAC/EFUSE/MPI calibration, recognises the panel and draws** | **true acceptance** |
+| **16** | **58x EPIC firmware: fetches vectors from PSRAM1, recognises the panel and draws** | **true acceptance** |
+| **17** | **57x EPD firmware: TCON geometry, L8 greys and one-tick-late EOF reach the screen** | **true acceptance** |
+| **18** | **58x DSI firmware: DSI PHY comes up, DPI_IF_CONF4 geometry and frames reach the screen** | **true acceptance** |
+| **19** | **lvgl/watch on all four series: serial reaches `Trans-anim finish`, dimensions, non-black pixels and sample points match** | **true acceptance** |
 
-**第 9 项才是关键。** 第 6–8 项都够不着 HAL：第 6、7 只读几个寄存器，
-**模型写错了照样能过**——`peripherals.md` §12.2 那个 DWT 映射错位的坑就骗过了
-它们全部。只有 SDK 原样构建的真实板子固件、一行不改地跑到 `main()`，才能证明
-整个 HAL 真的在模型上跑起来了——时钟树、电源、RTC、MPI、音频、控制台，整条链路。
-第 9b 项换 n16r8 再跑一遍：它的代码分区在 MPI2 NOR，CPU 必须从 `flash-base`
-取向量，MPI1 的 PSRAM 必须照常可写——qtest 只证明地址空间，证明不了复位后
-真的从那里起跑。
-第 10–14 项再用例程自带的结果验一遍**算得对不对**。第 12 项另外盖住 56x 独有的
-ramless DPI 帧路径：PTC1 不报帧完成中断的话，固件的 `draw_core()` 会超时断言。
-第 13 项用 `rt_tick` 的墙钟速率钉住 56x 的两条 tick 时钟路径。第 14 项（触控）
-验的是 GPIO1 PA31 → NVIC 84 → ISR 这一跳，见下段。第 15、16 项是 57x/58x 的
-验收：它们走的是另外两条启动路径（57x 先做 RC/EFUSE/MPI 校准，58x 从 PSRAM1
-取向量并拷 RETM veneer），任何一块缺失都会在串口出现断言或停在半路，不会
-出现 `EPIC blend succeeded` 和 `draw_rect_async called`。第 17、18 项再看
-两条显示路径：EPD 的尺寸只可能来自 `TCON_IF_CONF3/4`、灰阶只可能来自 L8 的
-低半字节，EOF 晚一拍否则 HAL 断言；DSI 的 PHY 不置 `BIAS_CAL.DONE` 就停在
-`HAL_DSI_Init()`，尺寸只可能来自 `DPI_IF_CONF4`。这两项都用 screendump 的
-具体像素判定，不只看串口。
+**Item 9 is the key one.** Items 6–8 cannot reach the HAL: 6 and 7 only read a
+few registers and **still pass with a wrong model** — the DWT mapping bug in
+`DESIGN.md` §12.2 fooled all of them. Only real-board firmware, built unmodified
+by the SDK, running to `main()` without a line changed, proves the whole HAL
+really runs on the model — clock tree, power, RTC, MPI, audio, console, the whole
+chain. Item 9b runs the n16r8 build through the same thing: its code partition is
+in MPI2 NOR, the CPU must fetch vectors from `flash-base`, and MPI1's PSRAM must
+remain writable — qtest proves only the address space, not that the core really
+starts there after reset. Items 10–14 then check **whether the maths is right**
+using the examples' own results. Item 12 additionally covers 56x's unique ramless
+DPI frame path: if PTC1 sends no frame-completion interrupt, the firmware's
+`draw_core()` times out and asserts. Item 13 pins 56x's two tick-clock paths
+through `rt_tick`'s wall-clock rate. Item 14 (touch) checks the GPIO1 PA31 →
+NVIC 84 → ISR hop, below. Items 15 and 16 are 57x/58x acceptance: they take the
+other two boot paths (57x does RC/EFUSE/MPI calibration first; 58x fetches
+vectors from PSRAM1 and copies RETM veneers), and any missing piece produces an
+assert or a stop halfway on serial, never `EPIC blend succeeded` and
+`draw_rect_async called`. Items 17 and 18 check two more display paths: the EPD's
+size can only come from `TCON_IF_CONF3/4`, its greys only from L8's low nibble,
+and EOF must be one tick late or the HAL asserts; DSI's PHY stopped at
+`HAL_DSI_Init()` unless `BIAS_CAL.DONE` is set, and its size can only come from
+`DPI_IF_CONF4`. Both judge specific screendump pixels, not just serial.
 
-**第 8 项补的是第 6、7 项够不着的另一半**：寄存器读写对，不等于像素出去了。
-它往显存放一块已知颜色、START、再让 monitor `screendump` 截图，然后解 PPM
-断言具体像素。不需要固件、不需要 SDL，所以进 CI。第 8b 项同理，钉的是 56x/58x
-的压缩帧：把 EXTDMA 打包出来的 RGB444 行直接写进内存，打开 `LAYER0_DECOMP`，
-截图确认解包器还原出七个已知颜色。打包器和解包器必须互为逆运算，任何一边
-改了布局，这一项就挂；手表固件里那条完整路径由 `[19]` 端到端覆盖。
+**Item 8 covers the half items 6 and 7 cannot reach**: registers reading and
+writing correctly does not mean pixels go out. It writes a known colour into the
+framebuffer, STARTs, has the monitor `screendump`, and asserts specific pixels in
+the PPM. It needs neither firmware nor SDL, so it runs in CI. Item 8b is the same
+idea, pinning 56x/58x compressed frames: write the RGB444 rows EXTDMA packs
+directly into memory, turn on `LAYER0_DECOMP`, and confirm by screenshot that the
+decompressor restores seven known colours. Packer and unpacker must be inverse
+operations; change the layout on either side and this item fails. The complete
+path in watch firmware is covered end to end by `[19]`.
 
-**第 8c 项补的是"第二颗核真的存在且能跑"。** qtest 里的 `[19f]`/`[19g]`/`[19h]`
-只碰 RAM6-9、mailbox 寄存器和 EZIP 的两条输出线，证明不了 machine 建了 ACPU、
-释放路径接上了、核会从 `0x20200000` 取向量、中断分叉进了它的 NVIC。8c 让
-HCPU 先置位 `RSTR2.ACPU`，在 hold 和 release 之间把 ACPU 的向量表写进 RAM6
-起点（模拟 bootloader 重启后拷镜像），再清 0；这样只有 release 时重新取向量，
-ACPU 才能跑起来。等它的就绪标志后触发 EPIC EOF、EZIP 完成和 mailbox C3；ACPU
-打开 IRQ 62/78/89，各 handler 写一个魔数，IRQ 78 的 handler 再用 C4 回一条，
-HCPU 自己的 IRQ 78 handler 写回执。五个字都对才算过；mailbox 两个方向都经过
-真实 NVIC，不只看 `ICSR.ISRPENDING`。两颗核都用 `-device loader` 直接装入，
-不依赖 bootloader；这条路径用 `-accel tcg`，CPU 要真的执行指令。
+**Item 8c covers "the second core really exists and can run".** qtest's
+`[19f]`/`[19g]`/`[19h]` only touch RAM6-9, the mailbox registers and EZIP's two
+output lines; they cannot prove that the machine created the ACPU, that the
+release path is wired, that the core fetches vectors from `0x20200000`, or that
+interrupt fan-out reaches its NVIC. 8c has HCPU first set `RSTR2.ACPU`, writes
+the ACPU's vector table into the start of RAM6 while it is held (simulating the
+bootloader copying the image after a restart), then clears it to 0; only by
+re-fetching vectors on release can the ACPU start. After its ready flag appears
+it triggers EPIC EOF, EZIP completion and mailbox C3; the ACPU enables IRQs
+62/78/89, each handler writes a magic value, IRQ 78's handler replies through C4,
+and HCPU's own IRQ 78 handler writes the acknowledgement. All five words must
+match; both mailbox directions go through the real NVIC, not just
+`ICSR.ISRPENDING`. Both cores are loaded directly with `-device loader`, with no
+bootloader; this path uses `-accel tcg`, because the CPU must really execute
+instructions.
 
-**第 14 项补的是 qtest 够不着的最后一跳。** 触控链的后半截是 GPIO1 的输出线 →
-NVIC 第 84 号线 → CPU 取异常。第 7 项里跑的 `qtest-touch.py` 用的是 `-accel qtest`
-的假 vCPU，一条 guest 指令都不执行，"CPU 取不取异常"它结构上看不到；它能读到
-NVIC 的"有外部中断挂起"（`ICSR.ISRPENDING`），但具体**是哪条线**也被 TrustZone
-挡着——这颗 cortex-m33 有安全扩展，中断默认定位到 Secure，而 qtest 是非安全访问，
-凡带向量号的 NVIC 读写（ISPR、ISER、ITNS）都会被 `attrs.secure || itns[vec]` 滤成
-0。所以第 14 项跑真固件、真 CPU 取向量 100（16 + 84），断言串口出
-`Touch down [120,200]`：**IRQ 号写错、`sysbus_connect_irq` 断掉、`qemu_set_irq`
-不驱动，这行都不会出现**，而固件其余部分照跑（LCD 刷新、`__main loop__` 都在），
-不看这一行是发现不了的。
+**Item 14 covers the last hop qtest cannot reach.** The second half of the touch
+chain is GPIO1's output line → NVIC line 84 → the CPU taking the exception.
+`qtest-touch.py` in item 7 uses qtest's fake vCPU, executes not one guest
+instruction, and structurally cannot see "does the CPU take the exception"; it
+can read the NVIC's "an external interrupt is pending" (`ICSR.ISRPENDING`), but
+**which line** is also blocked by TrustZone — this Cortex-M33 has the security
+extension, interrupts target Secure by default, and qtest accesses are non-secure,
+so every NVIC read/write carrying a vector number (ISPR, ISER, ITNS) is filtered
+to 0 by `attrs.secure || itns[vec]`. So item 14 runs real firmware, the real CPU
+takes vector 100 (16 + 84), and asserts that serial shows `Touch down [120,200]`:
+**a wrong IRQ number, a broken `sysbus_connect_irq`, or a `qemu_set_irq` that
+does not drive would all suppress that line**, while the rest of the firmware
+keeps running (LCD refresh and `__main loop__` are all there); without looking
+for that line it goes unnoticed.
 
-**第 19 项是四系列整机回归的自动入口。** 四份固件都是板级默认配置、未改
-源码；58x 用默认双核构建，并把同一次构建的 `acpu.bin` 装到 RAM6。检查串口
-marker、断言/异常、screendump 尺寸、非黑像素下限和若干实心区域的精确颜色；
-采样点在 `Trans-anim finish` 后 1 秒抓图，转场已经结束。52x/57x/58x 共用
-390×450 的采样点，56x 的 ramless 屏单独取。字体、EZIP 调色板、EPIC 图层或
-LCDC 帧路径任何一段错了，尺寸、像素数或采样点颜色都会对不上。
+**Item 19 is the automatic entry for the four-series whole-device regression.**
+All four firmware images use board-default configurations with unmodified
+sources; 58x uses the default dual-core build and loads the same build's
+`acpu.bin` into RAM6. It checks the serial marker, asserts/exceptions,
+screendump dimensions, a non-black pixel floor, and exact colours in several
+solid regions; the capture happens 1 second after `Trans-anim finish`, when the
+transition has ended. 52x/57x/58x share 390×450 sample points; 56x's ramless
+panel has its own. If fonts, EZIP palettes, EPIC layers or the LCDC frame path
+go wrong anywhere, the dimensions, pixel count or sample colours will not match.
 
-不跑脚本时手工至少查这几条：
+When not running the script, at least check these by hand:
 
 ```
-□ 两个二进制的 -M help 都能看到 sf32lb52x、sf32lb56x、sf32lb57x、sf32lb58x
-□ -device sifli-lcd-panel 下 screendump 的 PPM 里那块颜色是对的
-□ 真实板子固件能跑出 "Hello world!" 和 msh 提示符（不带 -semihosting）
-□ ezip 例程四句 [EZIP]Output is correct.
-□ epic 例程打 "EPIC blend succeeded"
-□ 56x epic 例程打 "draw_rect_async called"，screendump 里 (60,60) 是蓝
-□ 56x tick 双路：HCLK / FREQ_SCALING 各跑一次，3 秒 rt_tick 差约 3000
-□ 57x/58x epic 例程各打 "Found lcd co5300 id:331100h" 和 "draw_rect_async called"
-□ 57x EPD 例程打 "Found lcd epd_opm060da" 且 screendump 是 1032×758
-□ 58x DSI 例程（不挂面板设备）打 "Found lcd jd9365da" 且 screendump 是 800×1280
+□ both binaries' -M help show sf32lb52x, sf32lb56x, sf32lb57x and sf32lb58x
+□ with -device sifli-lcd-panel, the colour block in the screendump's PPM is right
+□ real-board firmware prints "Hello world!" and the msh prompt (without -semihosting)
+□ the ezip example prints four [EZIP]Output is correct. lines
+□ the epic example prints "EPIC blend succeeded"
+□ the 56x epic example prints "draw_rect_async called" and (60,60) is blue in the screendump
+□ 56x tick dual path: run HCLK / FREQ_SCALING once each, 3-second rt_tick delta about 3000
+□ the 57x/58x epic examples print "Found lcd co5300 id:331100h" and "draw_rect_async called"
+□ the 57x EPD example prints "Found lcd epd_opm060da" and the screendump is 1032×758
+□ the 58x DSI example (no panel device) prints "Found lcd jd9365da" and the screendump is 800×1280
 □ checkpatch 0 errors 0 warnings
-□ git ls-files --eol 显示 w/lf（不是 w/crlf）
-□ git diff --stat 只有自己的改动
-□ 提交带 Signed-off-by 且与 author 一致
+□ git ls-files --eol shows w/lf (not w/crlf)
+□ git diff --stat shows only your own changes
+□ commits carry Signed-off-by matching the author
 ```
 
 ---
 
-## 4. 环境坑
+## 4. Environment traps
 
-### ① 仓库里的 CRLF
+### ① CRLF in the repository
 
-Windows 上以 `core.autocrlf=true` checkout 时，shell 脚本/Makefile 全是 CRLF，
-Linux 下 `configure` 的 shebang 变成 `#!/bin/sh\r`，内核找不到解释器：
+Checking out with `core.autocrlf=true` on Windows turns shell scripts and
+Makefiles into CRLF, and on Linux `configure`'s shebang becomes `#!/bin/sh\r`,
+so the kernel cannot find the interpreter:
 
 ```
 configure: cannot execute: required file not found
 ```
 
-QEMU 的 `.gitattributes` 只标了 `*.patch`，**没保护脚本**。
+QEMU's `.gitattributes` marks only `*.patch`; it **does not protect scripts**.
 
-→ 所以本仓库只在 WSL 这份 Linux checkout 上工作。Windows 那份
-`E:\code2\sifli-qemu` 编不了（`pebble-qemu` 同理）。
+→ So this repository only works in this WSL Linux checkout. The Windows copy
+`E:\code2\sifli-qemu` cannot build (`pebble-qemu` is the same).
 
-**改文件时注意**：用工具编辑后要确认没被写成 CRLF：
+**When editing files**: after editing with a tool, confirm it was not written as
+CRLF:
 
 ```bash
-git ls-files --eol <file>      # 期望 w/lf
-# 万一变成 crlf：
+git ls-files --eol <file>      # expect w/lf
+# if it did become crlf:
 sed -i 's/\r$//' <file>
 ```
 
-否则 `git diff` 会把整个文件显示成改动。
+Otherwise `git diff` shows the whole file as changed.
 
-### ② 符号链接被展平
+### ② Symlinks are flattened
 
-`core.symlinks=false` 时 git 把符号链接写成「内容是目标路径的普通文件」，
-本仓库有 14 个（`rust/*/build.rs`、`subprojects/libv*-user/standard-headers/linux` 等）。
-构建时会报找不到 `standard-headers/linux/virtio_ring.h`。
+With `core.symlinks=false`, git writes a symlink as "an ordinary file whose
+content is the target path". This repository has 14 (`rust/*/build.rs`,
+`subprojects/libv*-user/standard-headers/linux`, …). The build then fails to
+find `standard-headers/linux/virtio_ring.h`.
 
 ```bash
-# 列出全部
+# list them all
 git ls-files -s | awk '$1=="120000" {print $4}'
 ```
 
-WSL 这份是正常 checkout，没这个问题。
+The WSL checkout is normal and does not have this problem.
 
-### ③ wrap 子项目要手动准备
+### ③ Wrap subprojects must be prepared by hand
 
-meson 自己下载 wrap 在这个环境不可靠，留下不完整目录后会一直报
-`Subproject exists but has no meson.build file`。要按 `.wrap` 钉的 revision 手动
-`git clone`，**并且把 `subprojects/packagefiles/<name>/` 覆盖进去**——
-`berkeley-softfloat-3` 的 `meson.build` 就是这么来的。
+meson downloading wraps itself is unreliable in this environment, and an
+incomplete directory left behind makes it keep reporting
+`Subproject exists but has no meson.build file`. Clone by hand at the revision
+pinned in the `.wrap`, **and overlay `subprojects/packagefiles/<name>/`** — that
+is where `berkeley-softfloat-3`'s `meson.build` comes from.
 
-构建脚本里已经处理了。
+The build script already handles this.
 
-### ④ 缺 `bzip2`
+### ④ Missing `bzip2`
 
-QEMU 的 `meson.build:177` 要求它（只为解包 EDK2 UEFI blob）。
-用 `--disable-install-blobs` 绕开。
+QEMU's `meson.build:177` requires it (only to unpack the EDK2 UEFI blob).
+Use `--disable-install-blobs` to bypass it.
 
-### ⑤ 内存
+### ⑤ Memory
 
-WSL 只分到 ~11 GiB，而 QEMU 默认按核数（12）并行编译，每路 `cc1` 几百 MB，
-会被 OOM reaper 杀掉（表现为 `rsync`/`ninja` 收到 SIGTERM）。
+WSL is given only ~11 GiB, and QEMU defaults to compiling one job per core (12),
+each `cc1` using hundreds of MB; the OOM reaper kills them (seen as `rsync`/
+`ninja` receiving SIGTERM).
 
-→ 用 `ninja -j6`。想彻底解决就在 `C:\Users\rabbi\.wslconfig` 里加：
+→ Use `ninja -j6`. To fix it properly, add this to
+`C:\Users\rabbi\.wslconfig`:
 
 ```ini
 [wsl2]
 memory=16GB
 ```
 
-### ⑥ `subprojects/libblkio/` 一直显示 untracked
+### ⑥ `subprojects/libblkio/` always shows as untracked
 
-上游 `subprojects/.gitignore` 列了所有 wrap 子项目，**唯独漏了 `libblkio`**。
-不影响构建（我们没开 libblkio），是纯噪音。
+Upstream's `subprojects/.gitignore` lists every wrap subproject **except
+`libblkio`**. It does not affect the build (libblkio is not enabled); it is pure
+noise.
 
-### ⑦ SDK 在 drvfs 上时 `source export.sh` 会卡很久
+### ⑦ `source export.sh` hangs for a long time when the SDK is on drvfs
 
-SDK 放在 `/mnt/e`（WSL 的 drvfs，实际是 Windows 盘）上时，`source export.sh`
-要几十秒到几分钟才返回——构建系统会对整棵树做 `git status`，而 drvfs 上每个
-文件的 `stat` 都要过一遍 9P，慢在这里。
+When the SDK is on `/mnt/e` (WSL's drvfs, really a Windows disk), `source
+export.sh` takes from tens of seconds to minutes to return — the build system
+runs `git status` over the whole tree, and every file's `stat` on drvfs goes
+through 9P, which is the slow part.
 
-临时绕开，让 git 别去比 `stat`（只影响这一次构建）：
+Temporary workaround, telling git not to compare `stat` (affects this build
+only):
 
 ```bash
 export GIT_CONFIG_COUNT=1
@@ -1024,142 +1366,162 @@ export GIT_CONFIG_VALUE_0=minimal
 source export.sh
 ```
 
-实测从"几分钟"降到 **26 秒**。或者把 SDK 放到 WSL 自己的文件系统里（`~/code/`），
-那就不用管这一条了。
+Measured: from "minutes" down to **26 seconds**. Or put the SDK on WSL's own
+filesystem (`~/code/`), and this trap disappears.
 
 ---
 
-## 5. 排查技巧
+## 5. Debugging techniques
 
-**看固件访问了哪些没实现的地址**：临时打开 `hw/arm/sifli-sf32lb52x.c` 里的
-`create_unimplemented_device()`（需 `#include "hw/misc/unimp.h"`）。
+**See which unimplemented addresses the firmware accesses**: temporarily enable
+`create_unimplemented_device()` in `hw/arm/sifli-sf32lb52x.c` (needs
+`#include "hw/misc/unimp.h"`).
 
-**拿调用栈**：先 `source <SDK>/export.sh`。SDK 自带的 GCC 工具链会进 PATH，
-`arm-none-eabi-gdb` 随之可用（`command -v arm-none-eabi-gdb` 应指向
-`~/.sifli/tools/arm-none-eabi-gcc/<ver>/bin`），不需要在 WSL 里另放一套。
-QEMU 用 `-S -gdb tcp::1234` 起来，连上去就能看寄存器、内存和调用栈：
+**Get a call stack**: first `source <SDK>/export.sh`. The SDK's GCC toolchain
+enters PATH and `arm-none-eabi-gdb` becomes available
+(`command -v arm-none-eabi-gdb` should point into
+`~/.sifli/tools/arm-none-eabi-gcc/<ver>/bin`); no separate WSL installation is
+needed. Start QEMU with `-S -gdb tcp::1234`, connect, and inspect registers,
+memory and call stacks:
 
 ```bash
 arm-none-eabi-gdb -q -ex 'target remote :1234' \
     -ex 'info threads' -ex 'thread 1' -ex 'bt'
 ```
 
-58x 的 HCPU/ACPU 在 `info threads` 里各是一个线程，可以分别切过去。宿主
-gdb 不一定带 ARM 支持；统一用 SDK 这套交叉 gdb。万一它不可用，再退回临时
-`fprintf(stderr, ...)` 打地址；对象生命周期类的崩溃可以顺带看 owner
-（`memory_region_init_rom()` 会对 owner 做 `DEVICE()`）。
+58x's HCPU/ACPU each appear as a thread in `info threads`, and you can switch
+between them. The host gdb may lack ARM support; always use the SDK's cross gdb.
+If it is unavailable, fall back to temporary `fprintf(stderr, ...)` of
+addresses; for object-lifetime crashes, also inspect the owner
+(`memory_region_init_rom()` does `DEVICE()` on the owner).
 
-**不开固件就读写外设寄存器**：用 qtest。它的 `writel`/`readl` 走
-`address_space_write/read`，和外设 MMIO 是同一条路，而且在机器建好、复位完成
-之后：
+**Read/write peripheral registers without firmware**: use qtest. Its
+`writel`/`readl` go through `address_space_write/read`, the same path as
+peripheral MMIO, after the machine is built and reset is complete:
 
 ```bash
 printf 'readl 0x5000001c\nwritel 0x50000010 0x10\nreadl 0x50000008\nquit\n' \
   | ./qemu-system-arm -M sf32lb52x -display none -serial none -qtest stdio 2>/dev/null
 ```
 
-返回值是 64 位十六进制。**别合并 stderr**——那里有 `[R ...]`/`[S ...]` 的 trace，
-会打乱取值顺序。
+Results are 64-bit hex. **Do not merge stderr** — the `[R ...]`/`[S ...]` traces
+there scramble the result order.
 
-`-device loader,addr=...,data=...,data-len=4` 也能写物理地址，但它在设备 reset
-**之前**执行，写进寄存器会被复位冲掉（写 SRAM 不受影响）。所以测寄存器要用 qtest。
+`-device loader,addr=...,data=...,data-len=4` can also write physical addresses,
+but it runs **before** device reset, so register writes are wiped by reset
+(writes to SRAM are unaffected). Use qtest for registers.
 
-**没有 `-kernel` 时必须加 `-S`**，否则 QEMU 会被 HardFault 打死：
+**With no `-kernel` you must add `-S`**, otherwise QEMU dies on HardFault:
 
 ```
 qemu: fatal: Lockup: can't escalate 3 to HardFault (current priority -1)
 ```
 
-qtest **不是**"只跑设备、不跑 CPU"——加速器仍然会让 vCPU 跑。没有 `-kernel`
-时它从一片全零的 ROM 开始执行，几秒后必然撞进 HardFault。只要那一项不需要
-客户机执行任何指令（读寄存器、写显存、截图），就加 `-S` 把 CPU 冻住。
-第 6、8 项都是因为这个原因带 `-S`。
+qtest is **not** "run devices only, no CPU" — the accelerator still runs the
+vCPU. With no `-kernel` it executes from an all-zero ROM and inevitably hits
+HardFault within seconds. Whenever an item needs no guest instructions (reading
+registers, writing the framebuffer, taking screenshots), add `-S` to freeze the
+CPU. Items 6 and 8 use it for this reason.
 
-**`screendump` 出的 PPM 行距不是 `宽 × 3`**。`ppm_save()`
-（`ui/ui-qmp-cmds.c:321`）每行写的是 `pixman_image_get_stride(linebuf)`，而那个
-`linebuf` 是 24bpp 的，pixman 会把行距按 4 字节对齐——390 像素时 1170 变成
-1172。**头里写的却还是 390 像素宽**，所以这个文件严格来说对不上标准，按
-`宽 × 3` 去解会从第二行起逐行错位。解的时候两个行距都试、以文件实际长度为准。
+**The PPM from `screendump` does not have stride `width × 3`.** `ppm_save()`
+(`ui/ui-qmp-cmds.c:321`) writes each row with
+`pixman_image_get_stride(linebuf)`, and that `linebuf` is 24bpp, so pixman aligns
+the stride to 4 bytes — 1170 becomes 1172 at 390 pixels. **The header still says
+390 pixels wide**, so strictly the file does not match the standard, and decoding
+it as `width × 3` is misaligned from the second row on. Try both strides when
+decoding and trust the file's actual length.
 
-**确认接口过滤逻辑**：
+**Confirm the interface filter logic**:
 ```bash
 sed -n '1113,1122p' qom/object.c
 ```
 
-外设模型的详细设计（薄语义、就绪位伪造、表驱动、加新外设的步骤）见
-`peripherals.md`。
+The detailed design of the peripheral models (thin semantics, faking ready bits,
+table-driven registers, steps for adding a peripheral) is in `DESIGN.md`.
 
 ---
 
-## 6. 分发的产物（CI）
+## 6. Distributable artifacts (CI)
 
-`.github/workflows/build.yml` 在 GitHub Actions 上为三个平台构建
-`qemu-system-arm`，每个平台一个可下载的产物。
-`build-dist.sh` 负责构建和打包，`build-static-deps.sh` 提供 macOS 的静态库。
+`.github/workflows/build.yml` builds `qemu-system-arm` on GitHub Actions for
+three platforms, one downloadable artifact each. `build-dist.sh` builds and
+packages; `build-static-deps.sh` supplies macOS's static libraries.
 
-产物里**只有 32 位的 `qemu-system-arm`**。SF32LB52x 是 Cortex-M33（ARMv8-M），
-aarch64 那个二进制对这个项目没有用处——虽然它也能跑这块板子，但为主力用途编
-一份用不上的二进制，只是让构建时间和下载体积都翻倍。
+The artifact contains **only the 32-bit `qemu-system-arm`**. SF32LB52x is a
+Cortex-M33 (ARMv8-M), and the aarch64 binary is useless for this project —
+although it can run the board too, building an unused binary for the main use
+case only doubles build time and download size.
 
-### 6.1 运行要求
+### 6.1 Runtime requirements
 
-**这是产物真正决定"能在哪儿跑"的东西**，和它打没打包库是两回事：
+**This is what really decides where the artifact can run**, and it is separate
+from whether libraries are bundled:
 
-| 平台 | 要求 | 由什么决定 |
+| Platform | Requirement | Decided by |
 |---|---|---|
-| Linux | **glibc ≥ 2.34**<br>（Ubuntu 21.10+ / Debian 12+ / RHEL 9+）<br>另需 `libglib2.0-0`、`libpixman-1-0`、`libpng16-16`、`zlib1g`、`libsdl2-2.0-0` | 产物里引用到的最高 `GLIBC_x.y` 符号（不是构建环境的版本）|
-| macOS | **macOS ≥ 11**，**仅 arm64** | `MACOSX_DEPLOYMENT_TARGET=11.0`；架构取决于 runner |
-| Windows | Windows 10+，x86_64 | MSYS2 mingw64 自身的下限 |
+| Linux | **glibc ≥ 2.34**<br>(Ubuntu 21.10+ / Debian 12+ / RHEL 9+)<br>also needs `libglib2.0-0`, `libpixman-1-0`, `libpng16-16`, `zlib1g`, `libsdl2-2.0-0` | the highest `GLIBC_x.y` symbol the artifact references (not the build host's version) |
+| macOS | **macOS ≥ 11**, **arm64 only** | `MACOSX_DEPLOYMENT_TARGET=11.0`; architecture follows the runner |
+| Windows | Windows 10+, x86_64 | MSYS2 mingw64's own minimum |
 
-**Linux 的下限要读产物，不能拿构建环境的 glibc 顶替。**
+**The Linux minimum must be read from the artifact, not substituted with the
+build host's glibc.**
 
-glibc 的函数带版本号（`memcpy@GLIBC_2.14`）。链接时二进制记下**用到的最高
-版本**，运行时动态链接器检查系统里有没有——没有就直接起不来：
+glibc functions carry version numbers (`memcpy@GLIBC_2.14`). At link time the
+binary records **the highest version it uses**, and at run time the dynamic
+loader checks whether the system has it — without it, the program does not start:
 
 ```
 version `GLIBC_2.38' not found
 ```
 
-所以产物能跑的**最低** glibc 版本，就是它引用到的最高 `GLIBC_x.y`：
+So the **lowest** glibc the artifact can run on is the highest `GLIBC_x.y` it
+references:
 
 ```bash
-objdump -T <二进制> | grep -o 'GLIBC_[0-9.]*' | sort -V | tail -1
+objdump -T <binary> | grep -o 'GLIBC_[0-9.]*' | sort -V | tail -1
 ```
 
-这个值**不可能超过构建环境的 glibc**（编不出系统里没有的符号），但通常低于它：
-CI 的 runner 是 22.04（glibc 2.35），而产物实际只用到 **2.34**。
+That value **cannot exceed the build host's glibc** (you cannot link against a
+symbol the system lacks), but is usually lower: CI's runner is 22.04 (glibc
+2.35), while the artifact actually uses only **2.34**.
 
-**在越新的系统上编，这个值只会越高，产物能跑的机器就越少。** 用 Ubuntu 24.04
-（glibc 2.39）编出来是 2.38，只能跑在 23.10+ 上。反过来永远成立：glibc 向后
-兼容，新系统能跑旧产物。CI 选 `ubuntu-22.04` 而不是 `-latest`，就是为了让产物
-跑在**更多**机器上——这是它唯一的理由。
+**Building on a newer system only raises that value, reducing the machines the
+artifact can run on.** Built on Ubuntu 24.04 (glibc 2.39) it is 2.38, runnable
+only on 23.10+. The converse always holds: glibc is backward-compatible, so
+newer systems run older artifacts. CI picks `ubuntu-22.04` rather than `-latest`
+precisely so the artifact runs on **more** machines — that is its only reason.
 
-**macOS 目前只有 arm64。** `macos-latest` 是 Apple silicon，产物在 Intel Mac 上
-跑不了（Rosetta 只能反方向：arm64 二进制不能在 Intel 上跑，反之可以）。要覆盖
-Intel 得再加一个 x86_64 的 job，而 GitHub 现在只有付费的 larger runner
-（`macos-latest-large`）提供 x86_64。
+**macOS is arm64 only for now.** `macos-latest` is Apple silicon, and the
+artifact cannot run on Intel Macs (Rosetta only goes one way: an arm64 binary
+cannot run on Intel, while an x86_64 binary can run on Apple silicon). Covering
+Intel needs another x86_64 job, and GitHub currently offers x86_64 only on the
+paid larger runners (`macos-latest-large`).
 
-### 6.2 三个平台为什么打包方式不同
+### 6.2 Why the three platforms package differently
 
-| 平台 | 打什么 | 为什么 |
+| Platform | What is packaged | Why |
 |---|---|---|
-| Linux | **不打** | 见 §6.3 |
-| macOS | 静态链接，不打 dylib | 否则二进制里是 `/opt/homebrew/opt/glib/lib/...` 这种绝对路径，机器上没有那个 Homebrew 就跑不起来 |
-| Windows | 打 MSYS2 的 DLL | 原装 Windows 上没有包管理器能拿到它们 |
+| Linux | **nothing** | see §6.3 |
+| macOS | statically linked, no dylibs | otherwise the binary contains absolute paths such as `/opt/homebrew/opt/glib/lib/...`, and machines without that Homebrew cannot run it |
+| Windows | MSYS2 DLLs | stock Windows has no package manager to obtain them |
 
-### 6.3 Linux 为什么不打库
+### 6.3 Why Linux bundles no libraries
 
-和 `pebble-qemu` 一致。把 `.so` 打进包看着更"自包含"，但：
+Same as `pebble-qemu`. Bundling `.so`s looks more self-contained, but:
 
-1. **它拿不掉 glibc 下限。** glibc 永远不能打进包，下限照样由构建环境决定。
-   产物会显得比实际更能跑——这是最坑的一点。
-2. **库版本被冻结，脱离发行版的安全更新。** `pcre2`、`zlib` 都有过 CVE。
-   系统包管理器升级了跟你无关，跑的是包里那份。
+1. **It cannot remove the glibc floor.** glibc can never be bundled, and the
+   floor is still decided by the build host. The artifact then looks more
+   portable than it is — the worst part.
+2. **Library versions freeze, diverging from distribution security updates.**
+   `pcre2` and `zlib` have both had CVEs. A system package upgrade does not
+   affect you; the bundled copy is what runs.
 
-代价只是要装两个包（`libglib2.0-0`、`libpixman-1-0`），几乎所有桌面发行版都有。
+The cost is only that two packages must be installed (`libglib2.0-0`,
+`libpixman-1-0`), which virtually every desktop distribution ships.
 
-构建脚本会把**依赖清单和 glibc 下限**都打出来——两者都是决定性的，而产物里
-都看不出来。清单是从二进制的 `NEEDED` 读的，不是手写的（手写的会漂）：
+The build script prints both the **dependency list and the glibc floor** —
+both are decisive and neither is visible in the artifact. The list is read from
+the binary's `NEEDED` entries, not hand-written (hand-written lists drift):
 
 ```
   no libraries bundled; the distribution provides these:
@@ -1168,21 +1530,24 @@ Intel 得再加一个 x86_64 的 job，而 GitHub 现在只有付费的 larger r
   decides that, and nothing in the artifact changes it.
 ```
 
-（`libbz2`、`libzstd` 本来也在列表里，configure 里补了
-`--disable-bzip2 --disable-zstd --disable-lzo --disable-snappy` 之后没了。）
+(`libbz2` and `libzstd` used to be in the list too; adding
+`--disable-bzip2 --disable-zstd --disable-lzo --disable-snappy` to configure
+removed them.)
 
-### 6.4 一条容易上当的检查
+### 6.4 A check that easily fools you
 
-**"产物能跑起来"证明不了它打包正确。**
+**"The artifact runs" does not prove it packaged correctly.**
 
-构建机上装着同样的库，所以一个**完全没打成功**的包照样能跑——它只是去用系统
-那份了。"挪到别处跑一下"也挡不住，因为别处（同一台机器）也有。
+The build machine has the same libraries installed, so a completely **failed
+packaging** still runs — it just uses the system's copies. "Run it somewhere
+else" does not help either, because somewhere else (on the same machine) has
+them too.
 
-要验的是**引用**，不是**行为**：
+What must be verified is the **references**, not the **behaviour**:
 
-| 平台 | 检查 | 在哪 |
+| Platform | Check | Where |
 |---|---|---|
-| macOS | `otool -L` 列出的路径里有没有非系统库 | `build-dist.sh` |
-| Windows | 每个从 `/mingw64` 解析的 DLL 在不在 exe 旁边 | `build-dist.sh` |
+| macOS | whether `otool -L` lists any non-system library path | `build-dist.sh` |
+| Windows | whether every DLL resolved from `/mingw64` sits next to the exe | `build-dist.sh` |
 
-两条不满足都直接 `exit 1`。
+Either failing exits 1.

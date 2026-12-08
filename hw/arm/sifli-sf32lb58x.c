@@ -392,7 +392,7 @@ static void sifli_sf32lb58x_init(MachineState *machine)
     /*
      * RAM6-9, where the ACPU image runs. On a real board the bootloader
      * copies acpu.bin here from its flash partition; the test and acceptance
-     * commands load the image directly instead (sf32lb58x-acpu-design.md).
+     * commands load the image directly instead (DESIGN.md §12.10).
      */
     memory_region_init_ram(&s->acpu_ram, NULL, "sifli.acpu-ram",
                            SF32LB58X_ACPU_RAM_SIZE, &error_fatal);

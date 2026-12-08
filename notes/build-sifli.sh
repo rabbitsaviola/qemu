@@ -1,15 +1,16 @@
 #!/bin/bash
-# 构建 sifli-qemu。可重复执行。
+# Build sifli-qemu. Safe to run repeatedly.
 #
-# 只在 WSL 的 Linux checkout 上工作 —— 它有 LF 和真符号链接，所以不需要
-# crlf / 符号链接的转换步骤（Windows 那份树编不了，原因见 build-and-verify.md）。
+# Only works on the WSL Linux checkout — it has LF and real symlinks, so no
+# crlf / symlink conversion steps are needed (the Windows tree cannot build;
+# reasons in build-and-verify.md).
 #
-# 用法：
+# Usage:
 #   bash notes/build-sifli.sh
 #
-# 环境变量可覆盖：
-#   SIFLI_QEMU_SRC    默认取本脚本所在目录的上一级
-#   SIFLI_QEMU_BUILD  默认 $HOME/build-sifli
+# Environment overrides:
+#   SIFLI_QEMU_SRC    defaults to the parent of this script's directory
+#   SIFLI_QEMU_BUILD  defaults to $HOME/build-sifli
 set -e
 
 export EMSDK_QUIET=1
@@ -18,14 +19,15 @@ export PATH="$HOME/.venvs/qemu/bin:$PATH"
 SRC=${SIFLI_QEMU_SRC:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
 BUILD=${SIFLI_QEMU_BUILD:-$HOME/build-sifli}
 
-echo "=== 源码: $SRC"
-echo "=== 构建: $BUILD"
+echo "=== source: $SRC"
+echo "=== build:  $BUILD"
 
-echo "=== 1. 准备 wrap 子项目 ==="
-# meson 自己下载 wrap 在这个环境里不可靠（留下不完整目录后会一直报
-# "Subproject exists but has no meson.build file"），所以按 .wrap 钉的
-# revision 手动 clone，并覆盖 packagefiles（berkeley-softfloat-3 的
-# meson.build 就是这么来的）。
+echo "=== 1. prepare wrap subprojects ==="
+# meson downloading wraps itself is unreliable in this environment (an
+# incomplete directory left behind makes it keep reporting "Subproject exists
+# but has no meson.build file"), so clone by hand at the revision pinned in the
+# .wrap and overlay packagefiles (that is where berkeley-softfloat-3's
+# meson.build comes from).
 cd "$SRC"
 for wrap in "$SRC"/subprojects/*.wrap; do
     name=$(basename "$wrap" .wrap)
@@ -41,7 +43,7 @@ for wrap in "$SRC"/subprojects/*.wrap; do
     fi
     rm -rf "$dest"
     if ! git clone --quiet "$url" "$dest" 2>/dev/null; then
-        echo "  $name: clone 失败，跳过"
+        echo "  $name: clone failed, skipping"
         continue
     fi
     [ -n "$rev" ] && git -C "$dest" checkout --quiet "$rev" 2>/dev/null || true
@@ -54,15 +56,16 @@ for wrap in "$SRC"/subprojects/*.wrap; do
     fi
 done
 
-# 已经配置过就不重来 —— configure 很慢，日常改代码只需要 ninja。
-# 要彻底重来就 rm -rf "$BUILD"。
+# Do not reconfigure once configured — configure is slow, and day-to-day code
+# changes only need ninja. To start over completely, rm -rf "$BUILD".
 if [ -f "$BUILD/build.ninja" ]; then
-    echo "=== 2. configure 已存在，跳过 ==="
+    echo "=== 2. configure already exists, skipping ==="
 else
     echo "=== 2. configure ==="
     mkdir -p "$BUILD"
     cd "$BUILD"
-    # aarch64-softmmu 也要编：machine 在 arm 和 aarch64 两个二进制里都得出现
+    # aarch64-softmmu must be built too: the machine must appear in both the arm
+    # and aarch64 binaries.
     "$SRC/configure" \
       --target-list=arm-softmmu,aarch64-softmmu \
       --disable-docs \
@@ -81,8 +84,9 @@ fi
 
 echo "=== 3. ninja ==="
 cd "$BUILD"
-# WSL 只分到 ~11GiB，默认按 12 核并行会被 OOM reaper 杀掉，限到 6 路
+# WSL gets only ~11GiB, and the default one job per core (12) is killed by the
+# OOM reaper; cap it at 6.
 ninja -j6 qemu-system-arm qemu-system-aarch64
 
-echo "=== 构建完成 ==="
+echo "=== build complete ==="
 ls -la qemu-system-arm qemu-system-aarch64

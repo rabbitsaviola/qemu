@@ -1,26 +1,30 @@
 #!/bin/bash
 #
-# 真机固件验证：三个 EPIC 场景跑一遍，每个都"起 QEMU → 盯串口 marker →
-# 冻住 vCPU → 读回真机 buffer → 按寄存器反算采样点 → 全分辨率逐像素比 →
-# 1:1 负对照必须不匹配"。
+# Real-board firmware verification: run the three EPIC scenarios, each of which
+# "starts QEMU -> watches the serial marker -> freezes the vCPU -> reads the
+# real-board buffer back -> derives sample points from the registers ->
+# compares every pixel at full resolution -> requires the 1:1 negative control
+# not to match".
 #
-# 和 notes/verify-sifli.sh、notes/qtest-sifli.sh 是同一套口径：全部通过退出
-# 码 0，有失败为 1；缺 SDK / 固件 / ezip 工具就打 [SKIP] 跳过，不算失败。
+# Same convention as notes/verify-sifli.sh and notes/qtest-sifli.sh: exit code 0
+# when everything passes, 1 on failure; missing SDK / firmware / ezip tool prints
+# [SKIP] and is skipped, not counted as failure.
 #
-# 为什么必须有这一项：qtest 只能按人写的值敲寄存器，验证不了"HAL 自己算出
-# 来的寄存器对不对"。这三个场景跑的是真实板子固件，寄存器是唯一真相。
+# Why this item must exist: qtest only writes human-chosen register values and
+# cannot verify "the registers the HAL computes itself are right". These three
+# scenarios run real-board firmware; registers are the only truth.
 #
-# 用法：
+# Usage:
 #   bash notes/realboard/run.sh
 #
-# 环境变量可覆盖：
-#   SIFLI_QEMU_BUILD     构建目录（默认 ~/build-sifli）
-#   SIFLI_SDK            SDK 根目录（默认 /mnt/e/code2/SiFli-SDK）
-#   SIFLI_ARM_NM         arm-none-eabi-nm（默认 arm-none-eabi-nm）
-#   SIFLI_REALBOARD_FW   固件 ELF，三个场景共用（默认 single_mode 那份）
-#   SIFLI_EZIP_TOOL      宿主 ezip 解码器（默认 $SIFLI_SDK/tools/png2ezip/ezip_linux）
-#   SIFLI_REALBOARD_WORK 工作目录（默认 $TMPDIR/sifli-realboard）
-#   SIFLI_REALBOARD_TIMEOUT  单个场景的超时秒数（默认 900）
+# Environment overrides:
+#   SIFLI_QEMU_BUILD     build directory (default ~/build-sifli)
+#   SIFLI_SDK            SDK root (default /mnt/e/code2/SiFli-SDK)
+#   SIFLI_ARM_NM         arm-none-eabi-nm (default arm-none-eabi-nm)
+#   SIFLI_REALBOARD_FW   firmware ELF shared by the three scenarios (default the single_mode build)
+#   SIFLI_EZIP_TOOL      host ezip decoder (default $SIFLI_SDK/tools/png2ezip/ezip_linux)
+#   SIFLI_REALBOARD_WORK working directory (default $TMPDIR/sifli-realboard)
+#   SIFLI_REALBOARD_TIMEOUT  per-scenario timeout in seconds (default 900)
 
 set -u
 
@@ -38,34 +42,35 @@ QEMU=$BUILD/qemu-system-arm
 FAILED=0
 SUMMARY=""
 
-# 环境变量要一路传到 python 那层；python 侧读的是同名的变量。
+# The environment variables must reach the python layer; the python side reads
+# the same names.
 export SIFLI_QEMU_BUILD="$BUILD" SIFLI_SDK="$SDK" SIFLI_ARM_NM="$ARM_NM"
 export SIFLI_EZIP_TOOL="$EZIP_TOOL" SIFLI_REALBOARD_FW="$FW"
 
 mkdir -p "$WORK"
 
-echo "sifli-qemu 真机固件验证"
-echo "  构建:   $BUILD"
+echo "sifli-qemu real-firmware verification"
+echo "  build:  $BUILD"
 echo "  SDK:    $SDK"
-echo "  固件:   $FW"
-echo "  工作区: $WORK"
+echo "  fw:     $FW"
+echo "  work:   $WORK"
 echo
 
-# ------------------------------------------------------------ 前置条件
-# QEMU 不在是构建问题，和 verify-sifli.sh 一样算失败；SDK 那边的资产缺了
-# 是环境问题，逐场景 [SKIP]。
+# ------------------------------------------------------------ preconditions
+# QEMU missing is a build problem, counted as failure like verify-sifli.sh;
+# missing SDK-side assets are an environment problem, [SKIP] per scenario.
 if [ ! -x "$QEMU" ]; then
-    echo "  [FAIL] 找不到 $QEMU，先跑 notes/build-sifli.sh"
+    echo "  [FAIL] cannot find $QEMU; run notes/build-sifli.sh first"
     echo
-    echo "有 1 项失败。"
+    echo "1 item failed."
     exit 1
 fi
 echo "  [PASS] $QEMU"
 echo
 
 run_scenario() {
-    # run_scenario <显示名> <tag> <抓取脚本> <比对脚本> [跳过原因]
-    # tag 只用 ASCII：它要当串口/monitor 日志的文件名。
+    # run_scenario <display name> <tag> <capture script> <verify script> [skip reason]
+    # tag is ASCII only: it becomes part of serial/monitor log filenames.
     local name=$1 tag=$2 cap=$3 ver=$4 reason=${5:-}
     echo "[$name]"
 
@@ -77,8 +82,9 @@ run_scenario() {
         return
     fi
 
-    # 工作区跨轮保留；verify 会 glob 整个目录，上一轮失败留下的帧会让这一轮
-    # 判错。每个场景先清掉自己的旧产物。
+    # The work directory persists across runs; verify globs the whole directory,
+    # and frames left by a previous failure would make this run judge wrongly.
+    # Each scenario clears its own old artifacts first.
     case $tag in
     rot)      rm -f "$WORK"/rot_deg*_buffer0.bin \
                      "$WORK"/rot_deg*_regs.txt "$WORK"/shot_rot_deg*.ppm ;;
@@ -90,7 +96,7 @@ run_scenario() {
     local log=$WORK/$tag.log
     if ! timeout "$TIMEOUT" python3 "$HERE/$cap" "$WORK" "$tag" \
             >"$log" 2>&1; then
-        echo "  [FAIL] 抓取失败或超时（$TIMEOUT 秒），日志 $log 末尾："
+        echo "  [FAIL] capture failed or timed out ($TIMEOUT s); tail of $log:"
         tail -8 "$log" | sed 's/^/         /'
         SUMMARY="$SUMMARY
   $name FAIL"
@@ -107,7 +113,7 @@ run_scenario() {
   $name PASS"
     else
         sed 's/^/  /' "$out"
-        echo "  [FAIL] 比对没过，日志 $out"
+        echo "  [FAIL] comparison failed; log $out"
         SUMMARY="$SUMMARY
   $name FAIL"
         FAILED=$((FAILED + 1))
@@ -115,31 +121,33 @@ run_scenario() {
     echo
 }
 
-# 每个场景单独起一次机器：互不影响，一个失败不会把别的拖下水。
+# Each scenario starts its own machine: they do not interfere, and one failure
+# does not drag the others down.
 skip_reason=""
 if [ ! -e "$FW" ]; then
-    skip_reason="缺固件 $FW（设 SIFLI_REALBOARD_FW 或 SIFLI_SDK）"
+    skip_reason="missing firmware $FW (set SIFLI_REALBOARD_FW or SIFLI_SDK)"
 elif ! command -v "$ARM_NM" >/dev/null 2>&1; then
-    skip_reason="找不到 $ARM_NM（设 SIFLI_ARM_NM）"
+    skip_reason="cannot find $ARM_NM (set SIFLI_ARM_NM)"
 fi
 
-# co-engine 那条路还要宿主解码器：QEMU 自己解 EZIP 也得靠它。
+# The co-engine path also needs the host decoder: QEMU itself depends on it to
+# decode EZIP.
 scale_reason=$skip_reason
 if [ -z "$scale_reason" ] && [ ! -x "$EZIP_TOOL" ]; then
-    scale_reason="缺 ezip 工具 $EZIP_TOOL（设 SIFLI_EZIP_TOOL）"
+    scale_reason="missing ezip tool $EZIP_TOOL (set SIFLI_EZIP_TOOL)"
 fi
 
-run_scenario 旋转      rot       cap_rot.py      verify_rot.py      "$skip_reason"
-run_scenario coeng缩放 scale     cap_scale.py    verify_scale.py    "$scale_reason"
-run_scenario 内存缩放  scalemem  cap_scalemem.py verify_scalemem.py "$skip_reason"
+run_scenario rotation    rot       cap_rot.py      verify_rot.py      "$skip_reason"
+run_scenario coeng-scale scale     cap_scale.py    verify_scale.py    "$scale_reason"
+run_scenario mem-scale   scalemem  cap_scalemem.py verify_scalemem.py "$skip_reason"
 
-# ------------------------------------------------------------------- 结果
-echo "===== 汇总 ====="
+# ------------------------------------------------------------------- result
+echo "===== summary ====="
 echo "$SUMMARY" | sed '/^$/d'
 echo
 if [ "$FAILED" -eq 0 ]; then
-    echo "全部通过。"
+    echo "all passed."
     exit 0
 fi
-echo "有 $FAILED 项失败。"
+echo "$FAILED item(s) failed."
 exit 1

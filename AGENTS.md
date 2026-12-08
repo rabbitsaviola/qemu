@@ -9,14 +9,9 @@ A semihosting stub (`qemu-support`'s `qemu_cortex_m33`) is not verification.
 
 | File | Contents |
 |---|---|
+| `notes/DESIGN.md` | Model architecture and design points (§0–§14, including secondary cores in §12.10); the machine family: partition, reuse, series data and adding a machine (§15–§17) |
 | `notes/build-and-verify.md` | Build, verification items, CI, environment pitfalls |
-| `notes/peripherals.md` | Peripheral model design, bring-up method, cross-series differences |
-| `notes/sf32lb56x-design.md` | 56x design and verification checklist; read before touching 56x, update when done |
-| `notes/sf32lb57x-design.md` | 57x design: third EPIC layout, moved LCDC block, EPD, RC/EFUSE/MPI calibration |
-| `notes/sf32lb58x-design.md` | 58x design: exec-base vs flash-base, two PSRAMs, ITCM/RETM, ramless, DSI |
-| `notes/watch-regression-design.md` | watch regression: state of the four series, the failure points, and the design choices |
-| `notes/sf32lb58x-acpu-design.md` | 58x ACPU: second M33, RAM6-9 image loading, reset release, mailbox/IPC, EPIC IRQ fan-out |
-| `notes/usage.md` | Machine and device command-line usage |
+| `notes/USAGE.md` | Machine and device command-line usage |
 
 The regression entry points are the three scripts under `notes/`; do not start
 a parallel set:
@@ -27,10 +22,10 @@ a parallel set:
 
 ## Definition of done
 
-- A model or behavior change must update the matching chapter of
-  `notes/peripherals.md`; build or verification changes must update
-  `notes/build-and-verify.md`. A new series or cross-layer feature also updates
-  its `notes/<topic>-design.md`.
+- A model or behavior change must update the matching section of
+  `notes/DESIGN.md`; build or verification changes must update
+  `notes/build-and-verify.md`. A new series or cross-layer feature adds its own
+  section to `DESIGN.md`.
 - Every change needs a check that fails when the change is wrong: extend one of
   the three scripts above. Code without a check is not done, and "all green"
   is not evidence.
@@ -49,9 +44,9 @@ a parallel set:
 
 A new series, a new display or peripheral path, or any change that crosses more
 than one of {machine, device model, verification scripts} starts with a design
-document in `notes/<topic>-design.md`. Write it before the first code change and
-keep it current when a bring-up finding changes the plan. It records what the
-code cannot show later:
+section in `notes/DESIGN.md`. Write it before the first code change and keep it
+current when a bring-up finding changes the plan. It records what the code
+cannot show later:
 
 - the HAL branch (`#if defined(SF32LB...)`) and the decision it forces;
 - address map, IRQs, memory map and boot path;

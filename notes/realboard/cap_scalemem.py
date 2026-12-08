@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
-"""场景 3：**内存图层**的 RGB565 缩小（不走 co-engine，走 VL 那条）。
+"""Scenario 3: RGB565 downscaling of a **memory layer** (not co-engine; the VL path).
 
-固件是 single_mode 的 `scale_memory_demo(multiple)`，源图是内存里的
-`mask_2_data`（270x270 RGB565），按 `scale_x = scale_y = 1024 * multiple`
-缩到 buffer0。`main()` 里只跑 2 和 3 倍。
+The firmware is single_mode's `scale_memory_demo(multiple)`, and the source is
+the in-memory `mask_2_data` (270x270 RGB565), scaled onto buffer0 by
+`scale_x = scale_y = 1024 * multiple`. `main()` runs only 2× and 3×.
 
-串口那行 `scale_mem start--- N` 是在 `drv_epic_blend()` 返回之后打的，
-buffer0 已经画好，冻在那一刻读回来就是这次的输出。
+The serial line `scale_mem start--- N` is printed after `drv_epic_blend()`
+returns; buffer0 is already drawn, and freezing at that moment reads back this
+job's output.
 
     cap_scalemem.py <workdir> [tag]
 
-产物（都在 workdir）：
-    mem_m{2,3}_buffer0.bin  冻住那一刻的 390x450 RGB565 帧
-    mem_m{2,3}_regs.txt     同时刻的 PC/r0-r15 + EPIC 寄存器
-    mask_2_data.bin         源图，从 guest 内存读
+Artifacts (all in workdir):
+    mem_m{2,3}_buffer0.bin  the 390x450 RGB565 frame at the frozen moment
+    mem_m{2,3}_regs.txt     PC/r0-r15 + EPIC registers at the same moment
+    mask_2_data.bin         source image, read from guest memory
 """
 import os
 import re
@@ -31,7 +32,7 @@ FREEZE_DELAY = 0.12
 
 def main():
     if len(sys.argv) < 2:
-        sys.exit("用法：cap_scalemem.py <workdir> [tag]")
+        sys.exit("usage: cap_scalemem.py <workdir> [tag]")
     workdir = sys.argv[1]
     tag = sys.argv[2] if len(sys.argv) > 2 else "scalemem"
     os.makedirs(workdir, exist_ok=True)
@@ -40,9 +41,9 @@ def main():
     _, mask_size, _ = c.symbol_bytes(c.FW, "mask_2_data")
     side = c.math.isqrt(mask_size // 2)
     if side * side * 2 != mask_size:
-        sys.exit("mask_2_data 不是正方形 RGB565：%d 字节" % mask_size)
+        sys.exit("mask_2_data is not square RGB565: %d bytes" % mask_size)
 
-    print("固件   %s" % c.FW)
+    print("firmware   %s" % c.FW)
     print("buffer0      = 0x%08x" % syms["buffer0"])
     print("mask_2_data  = 0x%08x (%dx%d)" % (syms["mask_2_data"], side, side))
 
@@ -59,7 +60,8 @@ def main():
             multiple = int(found[-1])
             if multiple not in WANTED or multiple in got:
                 continue
-            # 那行在 blend 返回之后、wait_done 之前，稳一点再冻。
+            # the line comes after blend returns and before wait_done; wait a
+            # little longer to be safe before freezing.
             time.sleep(FREEZE_DELAY)
             regs = ser.freeze()
             ratio_h = ser.reg32(c.EPIC + 0x03c)
@@ -77,17 +79,17 @@ def main():
                 src = ser.read(syms["mask_2_data"], mask_size)
                 with open(os.path.join(workdir, "mask_2_data.bin"), "wb") as f:
                     f.write(src)
-                print("mask_2_data first=%s 非零=%d"
+                print("mask_2_data first=%s non-zero=%d"
                       % (src[:8].hex(), sum(1 for b in src if b)))
                 src_saved = True
             nz = sum(1 for i in range(0, len(data), 2)
                      if data[i] or data[i + 1])
-            print("  抓到 m%d：非黑像素=%d" % (multiple, nz))
+            print("  captured m%d: non-black pixels=%d" % (multiple, nz))
             got.add(multiple)
             if len(got) < len(WANTED):
                 ser.cont()
         if len(got) < len(WANTED):
-            print("只抓到 m%s（超时 %ds）" % (sorted(got), TIMEOUT))
+            print("captured only m%s (timeout %ds)" % (sorted(got), TIMEOUT))
             return 1
         print("done got=%s" % sorted(got))
     return 0
