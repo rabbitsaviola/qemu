@@ -151,6 +151,10 @@ jobs:
       # platform breakage.
       - name: SiFli verification (Linux)
         if: matrix.os == 'linux'
+        # Explicit bash gives -eo pipefail. Under the implicit shell the
+        # pipeline below reports tee's status instead of verify's, and a
+        # failing check would not fail the job.
+        shell: bash
         env:
           SIFLI_QEMU_BUILD: dist/bin
           SIFLI_VERIFY_SCOPE: no-firmware
