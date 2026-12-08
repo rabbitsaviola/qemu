@@ -56,7 +56,7 @@ semantics"**:
 - For a `while` loop waiting on a bit, first decide whether it is **bounded**. A
   bounded loop (for example AUDCODEC's PLL calibration halving its step and
   exiting after four rounds) needs nothing; only an unbounded loop needs a faked
-  terminal state. See §11.8.
+  terminal state. See §12.6.
 
 ## Step 3: look for problems in these four categories
 
@@ -79,7 +79,7 @@ semantics"**:
 
 ### B. Does the verification have falsifying power (this project's biggest trap)
 
-**Structural checks lie.** The DWT mapping bug in `notes/DESIGN.md` §11.1
+**Structural checks lie.** The DWT mapping bug in `notes/DESIGN.md` §12.1
 left the model wrong while items 6-8 of `notes/verify-sifli.sh` still passed.
 For every new check, ask: **if the model were wrong, would this check still
 pass?** If yes, it is as good as absent.

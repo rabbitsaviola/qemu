@@ -68,7 +68,7 @@ head_sha=$(git rev-parse HEAD 2>/dev/null || echo none)
 # Long-lived untracked noise in this tree is not a change:
 #   .claude/                  our own configuration; changing it self-triggers endlessly
 #   subprojects/libblkio/     meson subproject cloned by hand per the .wrap
-#                             (see notes/build-and-verify.md §4.6)
+#                             (see notes/build-and-verify.md §4 ③/⑥)
 NOISE_PATH='^(\.claude/|subprojects/libblkio/)'
 NOISE="^(\?\?|..) ${NOISE_PATH#^}"
 dirty=$(git status --porcelain 2>/dev/null | grep -vE "$NOISE" || true)
@@ -83,7 +83,9 @@ fi
 
 [ -z "$dirty" ] && [ -z "$new_commits" ] && exit 0
 
-# Pure documentation changes with no new commits are not reviewed (correctness review of docs is pointless)
+# Pure documentation changes with no new commits are not prompted here:
+# AGENTS.md requires code-reviewer before the commit, and this hook only
+# catches code changes after the fact.
 if [ -z "$new_commits" ]; then
     paths=$(printf '%s\n' "$dirty" | sed 's/^...//; s/^.* -> //')
     if [ -n "$paths" ] && ! printf '%s\n' "$paths" | grep -qvE '\.md$'; then
@@ -150,8 +152,9 @@ shortstat=$(git diff HEAD --shortstat 2>/dev/null | sed 's/^ *//')
     echo "   **Check every \"restore state\" item at the end of its report**; if one is not"
     echo "   ticked, stop immediately and tell me, and do not touch the work tree again."
     echo
-    echo "If this turn was only small fixes (typos, log wording, comments), say so and stop;"
-    echo "both steps can be skipped."
+    echo "If this turn was only small fixes (typos, log wording, comments), skip step 2"
+    echo "only; step 1 is never skipped (pre-commit, or after the fact when the hook fires"
+    echo "on an existing commit)."
 } >&2
 
 exit 2
