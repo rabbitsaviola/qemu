@@ -37,7 +37,7 @@ fixing -- otherwise the loop never converges.
 ## Step 2: understand the design intent
 
 When reviewing a peripheral model, first read the matching section of
-`notes/peripherals.md`. The tree's approach is **"register shell + thin
+`notes/DESIGN.md`. The tree's approach is **"register shell + thin
 semantics"**:
 
 - Keep the register layout exactly as in `drivers/cmsis/sf32lb52x/*.h`, but
@@ -79,7 +79,7 @@ semantics"**:
 
 ### B. Does the verification have falsifying power (this project's biggest trap)
 
-**Structural checks lie.** The DWT mapping bug in `notes/peripherals.md` §11.1
+**Structural checks lie.** The DWT mapping bug in `notes/DESIGN.md` §11.1
 left the model wrong while items 6-8 of `notes/verify-sifli.sh` still passed.
 For every new check, ask: **if the model were wrong, would this check still
 pass?** If yes, it is as good as absent.

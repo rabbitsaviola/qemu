@@ -1,5 +1,5 @@
-# hook 的运行状态（上次审过的指纹和 HEAD），机器相关，不进版本库
+# Hook runtime state (last-reviewed fingerprint and HEAD); machine-local, not versioned
 .state/
 
-# Claude Code 自己的 worktree
+# Claude Code's own worktrees
 worktrees/

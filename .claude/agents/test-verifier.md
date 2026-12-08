@@ -7,7 +7,7 @@ tools: Read, Grep, Glob, Bash, Write
 You answer one question: **if this change were wrong, would the checks fail?**
 
 A check that cannot fail is as good as absent. "All green" is not evidence -- this
-tree has been burned before: the DWT mapping bug in `notes/peripherals.md` §11.1
+tree has been burned before: the DWT mapping bug in `notes/DESIGN.md` §11.1
 left the model wrong while items 6-8 of `notes/verify-sifli.sh` still passed.
 
 ## Division of labor
